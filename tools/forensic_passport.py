@@ -29,7 +29,9 @@ CERTIFIED_BASELINE = {
 
 
 def _canonical_bytes(obj: Any) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -103,7 +105,9 @@ def build_forensic_passport(
 
     passport_digest = _sha256_bytes(_canonical_bytes(body))
     witness_mac = (
-        hmac.new(witness_key, passport_digest.encode("ascii"), hashlib.sha256).hexdigest()
+        hmac.new(
+            witness_key, passport_digest.encode("ascii"), hashlib.sha256
+        ).hexdigest()
         if witness_key
         else None
     )
@@ -118,11 +122,16 @@ def build_forensic_passport(
     }
 
 
-def _verify_refusal_records(records: list[dict[str, Any]]) -> tuple[bool, list[str]]:
-    """يتحقق من تسلسل الإيصالات وقاعدة التصفير أولاً."""
+def _verify_refusal_records(
+    records: list[dict[str, Any]],
+) -> tuple[bool, list[str]]:
+    """يتحقق من تسلسل الإيصالات (0-based أو 1-based) وقاعدة التصفير أولاً."""
     errors: list[str] = []
     if not isinstance(records, list) or not records:
         return False, ["EMPTY_OR_INVALID_RECORDS"]
+
+    seqs = [rec["seq"] for rec in records if isinstance(rec, dict) and "seq" in rec]
+    start_seq = 1 if (seqs and seqs[0] == 1) else 0
 
     seen_zeroize = False
     prev_hash: str | None = None
@@ -132,7 +141,8 @@ def _verify_refusal_records(records: list[dict[str, Any]]) -> tuple[bool, list[s
             errors.append(f"INVALID_RECORD_TYPE_AT_{idx}")
             continue
 
-        if "seq" in rec and rec["seq"] != idx:
+        expected_seq = start_seq + idx
+        if "seq" in rec and rec["seq"] != expected_seq:
             errors.append(f"SEQ_MISMATCH_AT_{idx}:got_{rec['seq']}")
 
         rtype = rec.get("receipt_type") or rec.get("event_type") or rec.get("kind")
@@ -140,7 +150,11 @@ def _verify_refusal_records(records: list[dict[str, Any]]) -> tuple[bool, list[s
 
         if rtype in {"ZEROIZATION_RECEIPT", "ZEROIZE", "ZEROIZED"}:
             seen_zeroize = True
-        elif rtype in {"REFUSAL_RECEIPT", "OPERATION_REFUSED"} and zeroized_flag and not seen_zeroize:
+        elif (
+            rtype in {"REFUSAL_RECEIPT", "OPERATION_REFUSED"}
+            and zeroized_flag
+            and not seen_zeroize
+        ):
             errors.append(f"REFUSAL_BEFORE_ZEROIZATION_AT_{idx}")
 
         rec_prev = rec.get("prev_receipt_hash") or rec.get("prev_hash")
@@ -208,7 +222,9 @@ def verify_forensic_passport(
             checks["witness_mac_valid"] = False
             errors.append("MISSING_WITNESS_MAC")
         else:
-            expected_mac = hmac.new(witness_key, computed_digest.encode("ascii"), hashlib.sha256).hexdigest()
+            expected_mac = hmac.new(
+                witness_key, computed_digest.encode("ascii"), hashlib.sha256
+            ).hexdigest()
             if not hmac.compare_digest(expected_mac, str(claimed_mac)):
                 checks["witness_mac_valid"] = False
                 errors.append("WITNESS_MAC_MISMATCH")
@@ -247,7 +263,10 @@ def verify_forensic_passport(
 
 def export_passport(path: Path, passport_doc: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(passport_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(passport_doc, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _load_optional_json(path_str: str | None) -> dict[str, Any]:
@@ -263,26 +282,56 @@ def _load_optional_json(path_str: str | None) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="HAI Lab Portable Forensic Passport Tool")
+    parser = argparse.ArgumentParser(
+        description="HAI Lab Portable Forensic Passport Tool"
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_create = sub.add_parser("create", help="Build and export a forensic passport JSON file")
+    p_create = sub.add_parser(
+        "create", help="Build and export a forensic passport JSON file"
+    )
     p_create.add_argument("--repo-root", type=Path, default=Path("."))
-    p_create.add_argument("--output", type=Path, default=Path("reports/forensic_passport.json"))
-    p_create.add_argument("--evidence-json", default=None, help="Optional JSON file for ephemeral_evidence")
-    p_create.add_argument("--manifest-json", default=None, help="Optional JSON file for bundle_manifest")
-    p_create.add_argument("--summary-json", default=None, help="Optional JSON file for verification_summary")
-    p_create.add_argument("--witness-key-hex", default=None, help="Optional hex-encoded HMAC witness key")
+    p_create.add_argument(
+        "--output", type=Path, default=Path("reports/forensic_passport.json")
+    )
+    p_create.add_argument(
+        "--evidence-json",
+        default=None,
+        help="Optional JSON file for ephemeral_evidence",
+    )
+    p_create.add_argument(
+        "--manifest-json",
+        default=None,
+        help="Optional JSON file for bundle_manifest",
+    )
+    p_create.add_argument(
+        "--summary-json",
+        default=None,
+        help="Optional JSON file for verification_summary",
+    )
+    p_create.add_argument(
+        "--witness-key-hex",
+        default=None,
+        help="Optional hex-encoded HMAC witness key",
+    )
 
-    p_verify = sub.add_parser("verify", help="Verify an exported forensic passport JSON file")
+    p_verify = sub.add_parser(
+        "verify", help="Verify an exported forensic passport JSON file"
+    )
     p_verify.add_argument("passport_file", type=Path)
-    p_verify.add_argument("--witness-key-hex", default=None, help="Optional hex-encoded HMAC witness key")
+    p_verify.add_argument(
+        "--witness-key-hex",
+        default=None,
+        help="Optional hex-encoded HMAC witness key",
+    )
     p_verify.add_argument("--allow-unverified-baseline", action="store_true")
     p_verify.add_argument("--live-repo-root", type=Path, default=None)
 
     args = parser.parse_args(argv)
     try:
-        wkey = bytes.fromhex(args.witness_key_hex) if args.witness_key_hex else None
+        wkey = (
+            bytes.fromhex(args.witness_key_hex) if args.witness_key_hex else None
+        )
 
         if args.cmd == "create":
             evidence = _load_optional_json(args.evidence_json)
@@ -316,12 +365,18 @@ def main(argv: list[str] | None = None) -> int:
                 witness_key=wkey,
             )
             export_passport(args.output, doc)
-            print(json.dumps({
-                "ok": True,
-                "output": str(args.output),
-                "passport_sha256": doc["seal"]["passport_sha256"],
-                "signed": bool(doc["seal"]["witness_mac_sha256"]),
-            }, indent=2, ensure_ascii=False))
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "output": str(args.output),
+                        "passport_sha256": doc["seal"]["passport_sha256"],
+                        "signed": bool(doc["seal"]["witness_mac_sha256"]),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
             return 0
 
         if args.cmd == "verify":
@@ -330,7 +385,11 @@ def main(argv: list[str] | None = None) -> int:
                 doc,
                 witness_key=wkey,
                 require_frozen_baseline=not args.allow_unverified_baseline,
-                live_repo_root=args.live_repo_root.resolve() if args.live_repo_root else None,
+                live_repo_root=(
+                    args.live_repo_root.resolve()
+                    if args.live_repo_root
+                    else None
+                ),
             )
             print(json.dumps(asdict(report), indent=2, ensure_ascii=False))
             return 0 if report.valid else 2
@@ -343,4 +402,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
