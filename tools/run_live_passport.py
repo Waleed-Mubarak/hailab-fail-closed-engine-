@@ -1,1 +1,109 @@
+from __future__ import annotations
+
+import inspect
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from tools.ephemeral_evidence import RefusalProofLedger
+from tools.ephemeral_forensic_ledger import build_ephemeral_forensic_payload
+from tools.forensic_passport import (
+    build_forensic_passport,
+    export_passport,
+    verify_forensic_passport,
+)
+
+
+def _append_event(
+    ledger: RefusalProofLedger,
+    *,
+    event_type: str,
+    zeroized: bool,
+    state_digest: str,
+    command_raw: bytes = b"",
+) -> None:
+    """يمرر الحقول المدعومة في توقيع append_proof الحالي بأمان."""
+    sig = inspect.signature(ledger.append_proof)
+    candidates: dict[str, Any] = {
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "command_raw": command_raw,
+        "zeroized": zeroized,
+        "state_digest": state_digest,
+        "receipt_type": event_type,
+        "event_type": event_type,
+        "kind": event_type,
+    }
+    kwargs = {k: v for k, v in candidates.items() if k in sig.parameters}
+    ledger.append_proof(**kwargs)
+
+
+def _load_witness_key() -> tuple[bytes, str]:
+    key_hex = os.environ.get("WITNESS_KEY_HEX", "").strip()
+    if key_hex:
+        try:
+            key = bytes.fromhex(key_hex)
+        except ValueError as exc:
+            raise ValueError("Invalid WITNESS_KEY_HEX: expected valid hex string") from exc
+        if not key:
+            raise ValueError("Invalid WITNESS_KEY_HEX: value cannot be empty")
+        return key, "env:WITNESS_KEY_HEX"
+    return os.urandom(32), "ephemeral:os.urandom(32)"
+
+
+def main() -> int:
+    repo_root = Path(__file__).resolve().parent.parent
+    witness_key, key_source = _load_witness_key()
+
+    ledger = RefusalProofLedger(witness_key=witness_key)
+    _append_event(
+        ledger,
+        event_type="ZEROIZATION_RECEIPT",
+        zeroized=True,
+        state_digest="sha256:post_zeroize_live",
+        command_raw=b"ZEROIZE",
+    )
+    _append_event(
+        ledger,
+        event_type="REFUSAL_RECEIPT",
+        zeroized=True,
+        state_digest="sha256:post_zeroize_live",
+        command_raw=b"COMPUTE_AFTER_ZEROIZE",
+    )
+
+    payload = build_ephemeral_forensic_payload(ledger, witness_key=witness_key)
+    doc = build_forensic_passport(
+        repo_root=repo_root,
+        ephemeral_payload=payload,
+        witness_key=witness_key,
+    )
+
+    out_path = repo_root / "reports" / "forensic_passport.json"
+    export_passport(out_path, doc)
+
+    check = verify_forensic_passport(
+        doc,
+        witness_key=witness_key,
+        live_repo_root=repo_root,
+    )
+    print(
+        json.dumps(
+            {
+                "saved_to": str(out_path),
+                "witness_key_source": key_source,
+                "passport_sha256": doc["seal"]["passport_sha256"],
+                "valid": check.valid,
+                "checks": check.checks,
+                "errors": check.errors,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0 if check.valid else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
