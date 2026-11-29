@@ -4,9 +4,11 @@ import inspect
 import json
 import os
 import time
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from tools import ephemeral_evidence
 from tools.ephemeral_evidence import RefusalProofLedger
 from tools.ephemeral_forensic_ledger import build_ephemeral_forensic_payload
 from tools.forensic_passport import (
@@ -35,6 +37,35 @@ def _is_int_param(name: str, param: inspect.Parameter) -> bool:
     }
 
 
+def _find_enum_member(param_name: str, preferred_names: list[str] | None = None) -> Enum | None:
+    """يبحث في أدوات ephemeral_evidence عن عضو Enum مناسب للمعامل المطلوب."""
+    enum_classes: list[type[Enum]] = [
+        obj
+        for _, obj in inspect.getmembers(ephemeral_evidence, inspect.isclass)
+        if issubclass(obj, Enum) and len(obj) > 0
+    ]
+
+    candidates = [param_name.lower()]
+    if preferred_names:
+        candidates.extend(p.lower() for p in preferred_names)
+
+    for enum_cls in enum_classes:
+        cls_name = enum_cls.__name__.lower()
+        if any(token in cls_name for token in candidates if len(token) >= 4):
+            for member in enum_cls:
+                m_name = member.name.lower()
+                if any(token in m_name for token in ("zeroize", "refus", "expired", "revok", "denied", "fail", "post")):
+                    return member
+            return next(iter(enum_cls))
+
+    if param_name == "reason":
+        for enum_cls in enum_classes:
+            if "reason" in enum_cls.__name__.lower():
+                return next(iter(enum_cls))
+
+    return None
+
+
 def _append_event(
     ledger: RefusalProofLedger,
     *,
@@ -43,16 +74,18 @@ def _append_event(
     state_digest: str,
     command_raw: bytes = b"",
     lease_id: str = "lease-live-001",
-    reason: str = "POST_ZEROIZE_FAIL_CLOSED",
+    reason_hints: list[str] | None = None,
     access_count: int = 1,
 ) -> None:
-    """يمرر الوسائط المطلوبة والاختيارية لدالة append_proof بالأنواع الصحيحة."""
+    """يمرر الوسائط المطلوبة والاختيارية لدالة append_proof بالأنواع الصحيحة بما فيها Enums."""
     sig = inspect.signature(ledger.append_proof)
     now_ns = time.time_ns()
 
+    reason_enum = _find_enum_member("reason", reason_hints or [event_type])
+
     values_by_name: dict[str, Any] = {
         "lease_id": lease_id,
-        "reason": reason,
+        "reason": reason_enum if reason_enum is not None else event_type,
         "observed_at_ns": now_ns,
         "timestamp_ns": now_ns,
         "age_ns": 0,
@@ -72,9 +105,17 @@ def _append_event(
     kwargs: dict[str, Any] = {}
     for name, param in sig.parameters.items():
         if name in values_by_name:
-            kwargs[name] = values_by_name[name]
+            val = values_by_name[name]
+            if val == "" and param.default is inspect.Parameter.empty:
+                maybe_enum = _find_enum_member(name, reason_hints)
+                if maybe_enum is not None:
+                    val = maybe_enum
+            kwargs[name] = val
         elif param.default is inspect.Parameter.empty:
-            if _is_int_param(name, param):
+            maybe_enum = _find_enum_member(name, reason_hints)
+            if maybe_enum is not None:
+                kwargs[name] = maybe_enum
+            elif _is_int_param(name, param):
                 kwargs[name] = 0
             elif param.annotation is bool or str(param.annotation).strip() == "bool":
                 kwargs[name] = False
@@ -110,7 +151,7 @@ def main() -> int:
         zeroized=True,
         state_digest="sha256:post_zeroize_live",
         command_raw=b"ZEROIZE",
-        reason="ZEROIZE_COMPLETE",
+        reason_hints=["zeroize", "zeroized"],
         access_count=0,
     )
     _append_event(
@@ -119,7 +160,7 @@ def main() -> int:
         zeroized=True,
         state_digest="sha256:post_zeroize_live",
         command_raw=b"COMPUTE_AFTER_ZEROIZE",
-        reason="OPERATION_REFUSED_POST_ZEROIZE",
+        reason_hints=["refusal", "zeroized", "post_zeroize"],
         access_count=1,
     )
 
