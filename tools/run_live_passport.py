@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +23,19 @@ def _append_event(
     zeroized: bool,
     state_digest: str,
     command_raw: bytes = b"",
+    lease_id: str = "lease-live-001",
+    reason: str = "POST_ZEROIZE_FAIL_CLOSED",
 ) -> None:
-    """يمرر الحقول المدعومة في توقيع append_proof الحالي بأمان."""
+    """يمرر الوسائط المطلوبة والاختيارية لدالة append_proof حسب توقيعها الفعلي."""
     sig = inspect.signature(ledger.append_proof)
-    candidates: dict[str, Any] = {
+    now_ns = time.time_ns()
+
+    values_by_name: dict[str, Any] = {
+        "lease_id": lease_id,
+        "reason": reason,
+        "observed_at_ns": now_ns,
+        "timestamp_ns": now_ns,
+        "age_ns": 0,
         "pid": os.getpid(),
         "ppid": os.getppid(),
         "command_raw": command_raw,
@@ -34,8 +44,24 @@ def _append_event(
         "receipt_type": event_type,
         "event_type": event_type,
         "kind": event_type,
+        "accepted": not zeroized,
+        "refused": zeroized,
     }
-    kwargs = {k: v for k, v in candidates.items() if k in sig.parameters}
+
+    kwargs: dict[str, Any] = {}
+    for name, param in sig.parameters.items():
+        if name in values_by_name:
+            kwargs[name] = values_by_name[name]
+        elif param.default is inspect.Parameter.empty:
+            if param.annotation is int:
+                kwargs[name] = 0
+            elif param.annotation is bool:
+                kwargs[name] = False
+            elif param.annotation is bytes:
+                kwargs[name] = b""
+            else:
+                kwargs[name] = ""
+
     ledger.append_proof(**kwargs)
 
 
@@ -63,6 +89,7 @@ def main() -> int:
         zeroized=True,
         state_digest="sha256:post_zeroize_live",
         command_raw=b"ZEROIZE",
+        reason="ZEROIZE_COMPLETE",
     )
     _append_event(
         ledger,
@@ -70,6 +97,7 @@ def main() -> int:
         zeroized=True,
         state_digest="sha256:post_zeroize_live",
         command_raw=b"COMPUTE_AFTER_ZEROIZE",
+        reason="OPERATION_REFUSED_POST_ZEROIZE",
     )
 
     payload = build_ephemeral_forensic_payload(ledger, witness_key=witness_key)
@@ -106,4 +134,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
