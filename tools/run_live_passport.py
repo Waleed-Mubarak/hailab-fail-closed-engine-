@@ -16,6 +16,25 @@ from tools.forensic_passport import (
 )
 
 
+def _is_int_param(name: str, param: inspect.Parameter) -> bool:
+    ann = param.annotation
+    if ann is int:
+        return True
+    if isinstance(ann, str) and ann.strip() in {"int", "Optional[int]", "int | None"}:
+        return True
+    return name.endswith(("_count", "_ns", "_ms", "_s", "_id_num", "_code")) or name in {
+        "access_count",
+        "count",
+        "seq",
+        "pid",
+        "ppid",
+        "uid",
+        "gid",
+        "status_code",
+        "exit_code",
+    }
+
+
 def _append_event(
     ledger: RefusalProofLedger,
     *,
@@ -25,8 +44,9 @@ def _append_event(
     command_raw: bytes = b"",
     lease_id: str = "lease-live-001",
     reason: str = "POST_ZEROIZE_FAIL_CLOSED",
+    access_count: int = 1,
 ) -> None:
-    """يمرر الوسائط المطلوبة والاختيارية لدالة append_proof حسب توقيعها الفعلي."""
+    """يمرر الوسائط المطلوبة والاختيارية لدالة append_proof بالأنواع الصحيحة."""
     sig = inspect.signature(ledger.append_proof)
     now_ns = time.time_ns()
 
@@ -36,6 +56,7 @@ def _append_event(
         "observed_at_ns": now_ns,
         "timestamp_ns": now_ns,
         "age_ns": 0,
+        "access_count": access_count,
         "pid": os.getpid(),
         "ppid": os.getppid(),
         "command_raw": command_raw,
@@ -53,11 +74,11 @@ def _append_event(
         if name in values_by_name:
             kwargs[name] = values_by_name[name]
         elif param.default is inspect.Parameter.empty:
-            if param.annotation is int:
+            if _is_int_param(name, param):
                 kwargs[name] = 0
-            elif param.annotation is bool:
+            elif param.annotation is bool or str(param.annotation).strip() == "bool":
                 kwargs[name] = False
-            elif param.annotation is bytes:
+            elif param.annotation is bytes or str(param.annotation).strip() == "bytes":
                 kwargs[name] = b""
             else:
                 kwargs[name] = ""
@@ -90,6 +111,7 @@ def main() -> int:
         state_digest="sha256:post_zeroize_live",
         command_raw=b"ZEROIZE",
         reason="ZEROIZE_COMPLETE",
+        access_count=0,
     )
     _append_event(
         ledger,
@@ -98,6 +120,7 @@ def main() -> int:
         state_digest="sha256:post_zeroize_live",
         command_raw=b"COMPUTE_AFTER_ZEROIZE",
         reason="OPERATION_REFUSED_POST_ZEROIZE",
+        access_count=1,
     )
 
     payload = build_ephemeral_forensic_payload(ledger, witness_key=witness_key)
