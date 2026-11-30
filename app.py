@@ -28,6 +28,11 @@ for path in (current_dir, src_dir):
 from frozen_worker_supervisor import FrozenWorkerSupervisor
 from tools.forensic_bundle import verify_bundle
 from tools.forensic_companion import build_engine_report, save_report
+from tools.forensic_passport import (
+    build_forensic_passport,
+    export_passport,
+    verify_forensic_passport,
+)
 
 app = Flask(__name__)
 
@@ -336,6 +341,13 @@ def _get_runtime_snapshot() -> dict:
             "is_purged": vault.is_purged,
             "is_isolated": panic_handler.is_isolated,
         }
+
+
+def _load_optional_witness_key_from_env() -> bytes | None:
+    raw_hex = os.environ.get("WITNESS_KEY_HEX", "").strip()
+    if not raw_hex:
+        return None
+    return bytes.fromhex(raw_hex)
 
 
 @app.route("/")
@@ -655,6 +667,7 @@ def supervisor_terminate():
 
 
 COMPANION_REPORT_PATH = Path(current_dir) / "reports" / "companion_report.json"
+PASSPORT_REPORT_PATH = Path(current_dir) / "reports" / "forensic_passport.json"
 BUNDLES_DIR = Path(current_dir) / "reports" / "bundles"
 DEFAULT_PUB_KEY = Path(current_dir) / "keys" / "forensic_ed25519.pub"
 DEFAULT_LEDGER_PATH = Path(current_dir) / "reports" / "verification_ledger.jsonl"
@@ -704,6 +717,99 @@ def api_companion_refresh():
             "checked_at_utc": report.get("checked_at_utc"),
             "diff_from_previous": report.get("diff_from_previous"),
             "blackbox_verified": report.get("blackbox_verification", {}).get("verified"),
+        }), 200
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.route("/forensic/passport", methods=["GET"])
+def get_forensic_passport():
+    if not PASSPORT_REPORT_PATH.exists():
+        return jsonify({
+            "available": False,
+            "reason": "reports/forensic_passport.json not created yet",
+        }), 200
+
+    try:
+        doc = json.loads(PASSPORT_REPORT_PATH.read_text(encoding="utf-8"))
+        witness_key = _load_optional_witness_key_from_env()
+        check = verify_forensic_passport(
+            doc,
+            witness_key=witness_key,
+            live_repo_root=Path(current_dir),
+        )
+        return jsonify({
+            "available": True,
+            "valid": check.valid,
+            "schema_version": check.schema_version,
+            "passport_sha256": check.passport_sha256,
+            "checks": check.checks,
+            "errors": check.errors,
+            "seal": doc.get("seal"),
+        }), 200
+    except Exception as exc:
+        return jsonify({"available": False, "reason": str(exc)}), 200
+
+
+@app.route("/api/passport/create", methods=["POST"])
+def api_create_forensic_passport():
+    try:
+        snap = _get_runtime_snapshot()
+        logs = audit_logger.read_lines()
+        last_log_hash = (
+            logs[-1].split("| HASH:")[-1].strip()
+            if logs and "| HASH:" in logs[-1]
+            else None
+        )
+        zeroized_flag = bool(snap.get("is_purged") or snap.get("is_isolated"))
+        h0 = hashlib.sha256(f"zeroize:{zeroized_flag}".encode("utf-8")).hexdigest()
+        h1 = hashlib.sha256(f"audit:{last_log_hash or 'none'}".encode("utf-8")).hexdigest()
+
+        ev_records = [
+            {
+                "seq": 0,
+                "receipt_type": "ZEROIZATION_RECEIPT",
+                "zeroized": zeroized_flag,
+                "prev_receipt_hash": None,
+                "receipt_hash": h0,
+            },
+            {
+                "seq": 1,
+                "receipt_type": "REFUSAL_RECEIPT",
+                "zeroized": zeroized_flag,
+                "prev_receipt_hash": h0,
+                "receipt_hash": h1,
+            },
+        ]
+
+        witness_key = _load_optional_witness_key_from_env()
+        doc = build_forensic_passport(
+            repo_root=Path(current_dir),
+            ephemeral_payload={
+                "records": ev_records,
+                "runtime_snapshot": snap,
+                "audit_entries_count": len(logs),
+            },
+            verification_summary={
+                "audit_chain": verify_audit_chain_status(),
+                "blackbox_sealed": bool(black_box.last_seal_info),
+            },
+            witness_key=witness_key,
+        )
+        export_passport(PASSPORT_REPORT_PATH, doc)
+        check = verify_forensic_passport(
+            doc,
+            witness_key=witness_key,
+            live_repo_root=Path(current_dir),
+        )
+
+        return jsonify({
+            "ok": True,
+            "saved_to": str(PASSPORT_REPORT_PATH),
+            "valid": check.valid,
+            "passport_sha256": check.passport_sha256,
+            "checks": check.checks,
+            "errors": check.errors,
         }), 200
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
