@@ -262,6 +262,18 @@
       <pre class="console" id="companion-box">Loading...</pre>
     </div>
 
+    <div class="card">
+      <div class="card-head">
+        <h3>Forensic Passport (/forensic/passport)</h3>
+        <div class="head-actions">
+          <button type="button" class="btn-sm ok-btn" id="gen-passport-btn" onclick="createForensicPassport()">GENERATE PASSPORT</button>
+          <button type="button" class="btn-sm" onclick="refreshPassport()">VERIFY PASSPORT</button>
+        </div>
+      </div>
+      <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;" id="passport-meta">Loading forensic passport status...</div>
+      <pre class="console" id="passport-box">Loading...</pre>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <h3>Command & Audit Output</h3>
@@ -528,6 +540,49 @@
       }
     }
 
+    async function createForensicPassport() {
+      const btn = document.getElementById("gen-passport-btn");
+      const boxEl = document.getElementById("passport-box");
+      const metaEl = document.getElementById("passport-meta");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/passport/create", { method: "POST" });
+        const data = await res.json();
+        document.getElementById("output-box").textContent = JSON.stringify(data, null, 2);
+        if (data.ok) {
+          metaEl.textContent = `Valid: ${Boolean(data.valid)} | SHA-256: ${(data.passport_sha256 || "").slice(0, 16)}...`;
+          boxEl.textContent = JSON.stringify(data, null, 2);
+        } else {
+          metaEl.textContent = `Passport generation failed`;
+          boxEl.textContent = JSON.stringify(data, null, 2);
+        }
+      } catch (e) {
+        metaEl.textContent = "Passport generation error";
+        boxEl.textContent = String(e);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function refreshPassport() {
+      const metaEl = document.getElementById("passport-meta");
+      const boxEl = document.getElementById("passport-box");
+      try {
+        const res = await fetch("/forensic/passport");
+        const payload = await res.json();
+        if (!payload.available) {
+          metaEl.textContent = `Unavailable: ${payload.reason || "No passport found"}`;
+          boxEl.textContent = JSON.stringify(payload, null, 2);
+          return;
+        }
+        metaEl.textContent = `Valid: ${Boolean(payload.valid)} | Schema: ${payload.schema_version || "N/A"} | SHA-256: ${(payload.passport_sha256 || "").slice(0, 16)}...`;
+        boxEl.textContent = JSON.stringify(payload, null, 2);
+      } catch (e) {
+        metaEl.textContent = "Passport fetch error";
+        boxEl.textContent = String(e);
+      }
+    }
+
     async function refreshAll() {
       try {
         const [stRes, sumRes, logsRes, metRes] = await Promise.all([
@@ -631,6 +686,7 @@
     refreshAll();
     loadBundlesList();
     supervisorRefreshStatus();
+    refreshPassport();
     setInterval(refreshAll, 3000);
   </script>
 </body>
