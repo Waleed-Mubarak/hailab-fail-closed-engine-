@@ -19,6 +19,9 @@ from tools.forensic_passport import (
 SCHEMA_VERSION = "hailab.baseline_attestation.v1"
 DEFAULT_ATTESTATION_PATH = Path("reports/baseline_attestation.json")
 
+DEFAULT_SCOPE_A_COMMIT = "191928d0e5354d8686c664a9aaa20e7ca2d323df"
+DEFAULT_SCOPE_B_COMMIT = "59a98bcf5c9c55454e750fe4d8a136235803717c"
+
 
 @dataclass(frozen=True)
 class AttestationVerificationResult:
@@ -31,6 +34,15 @@ def _compute_file_sha256(path: Path) -> Optional[str]:
     if not path.is_file():
         return None
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _resolve_expected_commit(rel_file: str, meta: Dict[str, Any]) -> str:
+    raw_commit = meta.get("commit") or meta.get("certified_commit")
+    if raw_commit:
+        return str(raw_commit)
+    if "scope_b" in rel_file.replace("\\", "/"):
+        return DEFAULT_SCOPE_B_COMMIT
+    return DEFAULT_SCOPE_A_COMMIT
 
 
 def build_baseline_attestation(
@@ -47,7 +59,7 @@ def build_baseline_attestation(
     for scope_key, meta in CERTIFIED_BASELINE.items():
         rel_file = str(meta["file"])
         expected_sha256 = str(meta["sha256"]).lower()
-        expected_commit = str(meta["commit"])
+        expected_commit = _resolve_expected_commit(rel_file, meta)
         actual_sha256 = _compute_file_sha256(root / rel_file)
         matched = actual_sha256 is not None and actual_sha256.lower() == expected_sha256
         if not matched:
@@ -171,10 +183,11 @@ def verify_baseline_attestation(
             per_scope_ok = False
             errors.append(f"MISSING_SCOPE_ENTRY:{scope_key}")
             continue
+        expected_commit = _resolve_expected_commit(str(meta["file"]), meta)
         if (
             s_entry.get("file") != meta["file"]
             or str(s_entry.get("expected_sha256", "")).lower() != str(meta["sha256"]).lower()
-            or str(s_entry.get("expected_commit", "")) != str(meta["commit"])
+            or str(s_entry.get("expected_commit", "")) != expected_commit
             or not bool(s_entry.get("matched"))
         ):
             per_scope_ok = False
@@ -207,7 +220,10 @@ def _load_key_from_env(env_var: str = "WITNESS_KEY_HEX") -> Optional[bytes]:
     raw = os.environ.get(env_var, "").strip()
     if not raw:
         return None
-    return bytes.fromhex(raw)
+    try:
+        return bytes.fromhex(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid hex value in {env_var}") from exc
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -274,4 +290,3 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
