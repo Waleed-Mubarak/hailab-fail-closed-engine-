@@ -1,137 +1,183 @@
+from __future__ import annotations
+
 import argparse
-import hashlib
+import copy
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
-from passport_verifier import (
-    EXPECTED_SCHEMA,
-    canonical_hash,
-    check_passport,
-    sign_mac,
+from tools.forensic_passport import (
+    PASSPORT_SCHEMA_VERSION,
+    build_forensic_passport,
+    export_passport,
+    verify_forensic_passport,
 )
 
 DEFAULT_KEY = b"hailab-witness-key-v1-secure"
-DEFAULT_BASELINE = "baseline-locked-2026"
 
 
-def build_sample_passport(
-    witness_key: bytes = DEFAULT_KEY,
-    baseline: str = DEFAULT_BASELINE,
-    seq: int = 1,
-    state: str = "verified",
-) -> dict[str, Any]:
-    payload = {
-        "schema": EXPECTED_SCHEMA,
-        "seq": seq,
-        "frozen_baseline": baseline,
-        "state": state,
-    }
-    digest = canonical_hash(payload)
+def _sample_evidence(state: str = "verified") -> dict[str, Any]:
     return {
-        "payload": payload,
-        "sha256": digest,
-        "witness_mac": sign_mac(digest, witness_key),
+        "records": [
+            {
+                "seq": 0,
+                "receipt_type": "ZEROIZATION_RECEIPT",
+                "zeroized": True,
+                "prev_receipt_hash": None,
+                "receipt_hash": "h0_zeroize",
+            },
+            {
+                "seq": 1,
+                "receipt_type": "REFUSAL_RECEIPT",
+                "zeroized": True,
+                "prev_receipt_hash": "h0_zeroize",
+                "receipt_hash": f"h1_{state}",
+            },
+        ]
     }
 
 
-def run_builtin_challenge(witness_key: bytes, baseline: str) -> int:
-    valid = build_sample_passport(witness_key=witness_key, baseline=baseline, seq=1)
+def run_builtin_challenge(repo_root: Path, witness_key: bytes) -> int:
+    clean_doc = build_forensic_passport(
+        repo_root=repo_root,
+        ephemeral_payload=_sample_evidence("verified"),
+        witness_key=witness_key,
+    )
 
     print(
         json.dumps(
             {
-                "schema_version": EXPECTED_SCHEMA,
+                "schema_version": PASSPORT_SCHEMA_VERSION,
                 "valid": True,
-                "sha256": valid["sha256"],
+                "passport_sha256": clean_doc["seal"]["passport_sha256"],
             },
             indent=2,
+            ensure_ascii=False,
         )
     )
 
-    tampered_payload = json.loads(json.dumps(valid))
-    tampered_payload["payload"]["state"] = "tampered-by-challenger"
+    tampered_payload = copy.deepcopy(clean_doc)
+    tampered_payload["passport"]["ephemeral_evidence"]["records"][1]["zeroized"] = False
 
-    tampered_digest = json.loads(json.dumps(valid))
-    tampered_digest["sha256"] = hashlib.sha256(b"forged-digest").hexdigest()
+    tampered_seal = copy.deepcopy(clean_doc)
+    tampered_seal["seal"]["passport_sha256"] = "f" * 64
+
+    broken_chain_doc = build_forensic_passport(
+        repo_root=repo_root,
+        ephemeral_payload={
+            "records": [
+                {
+                    "seq": 0,
+                    "receipt_type": "ZEROIZATION_RECEIPT",
+                    "zeroized": True,
+                    "prev_receipt_hash": None,
+                    "receipt_hash": "h0_chain",
+                },
+                {
+                    "seq": 1,
+                    "receipt_type": "REFUSAL_RECEIPT",
+                    "zeroized": True,
+                    "prev_receipt_hash": "wrong_prev_hash",
+                    "receipt_hash": "h1_chain",
+                },
+            ]
+        },
+        witness_key=witness_key,
+    )
 
     scenarios = [
-        ("01_CLEAN_BASELINE", valid, witness_key, 1, baseline),
-        ("02_TAMPERED_PAYLOAD", tampered_payload, witness_key, 1, baseline),
-        ("03_FORGED_DIGEST", tampered_digest, witness_key, 1, baseline),
-        ("04_WRONG_WITNESS_KEY", valid, b"wrong-witness-key-value-000", 1, baseline),
-        ("05_SEQUENCE_DRIFT", valid, witness_key, 2, baseline),
-        ("06_BASELINE_DRIFT", valid, witness_key, 1, "baseline-drifted-999"),
+        ("01_CLEAN_PASSPORT", clean_doc, witness_key, False),
+        ("02_TAMPERED_PAYLOAD", tampered_payload, witness_key, False),
+        ("03_FORGED_SEAL_DIGEST", tampered_seal, witness_key, False),
+        ("04_WRONG_WITNESS_KEY", clean_doc, b"wrong-witness-key-value-000", False),
+        ("05_BROKEN_HASH_CHAIN", broken_chain_doc, witness_key, False),
+        ("06_STRICT_FROZEN_BASELINE", clean_doc, witness_key, True),
     ]
 
-    any_unexpected_pass = False
-    for label, record, key, exp_seq, exp_base in scenarios:
-        status, reason = check_passport(
-            record,
-            key,
-            expected_seq=exp_seq,
-            expected_baseline=exp_base,
+    unexpected_pass = False
+    for idx, (label, doc, key, require_baseline) in enumerate(scenarios):
+        rep = verify_forensic_passport(
+            doc,
+            witness_key=key,
+            require_frozen_baseline=require_baseline,
         )
-        print(f"[{label}] -> {status} ({reason})")
-        if label != "01_CLEAN_BASELINE" and status == "ACCEPTED":
-            any_unexpected_pass = True
+        print(f"[{label}] -> valid={rep.valid} errors={rep.errors}")
+        if idx > 0 and rep.valid:
+            unexpected_pass = True
 
-    return 1 if any_unexpected_pass else 0
+    return 1 if unexpected_pass else 0
 
 
 def verify_external_file(
     file_path: Path,
     witness_key: bytes,
-    seq: int | None,
-    baseline: str | None,
+    require_frozen_baseline: bool,
+    live_repo_root: Path | None,
 ) -> int:
     if not file_path.exists():
         print(f"[ERROR] File not found: {file_path}", file=sys.stderr)
         return 2
 
     try:
-        record = json.loads(file_path.read_text(encoding="utf-8"))
+        doc = json.loads(file_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         print(f"[REJECTED] invalid_json ({exc})")
         return 1
 
-    status, reason = check_passport(
-        record,
-        witness_key,
-        expected_seq=seq,
-        expected_baseline=baseline,
-    )
-    sha_preview = record.get("sha256", "") if isinstance(record, dict) else ""
+    if not isinstance(doc, dict):
+        print("[REJECTED] invalid_json_root")
+        return 1
 
+    rep = verify_forensic_passport(
+        doc,
+        witness_key=witness_key,
+        require_frozen_baseline=require_frozen_baseline,
+        live_repo_root=live_repo_root,
+    )
     print(
         json.dumps(
             {
-                "schema_version": EXPECTED_SCHEMA,
-                "valid": status == "ACCEPTED",
-                "sha256": sha_preview,
-                "status": status,
-                "reason": reason,
+                "schema_version": rep.schema_version,
+                "valid": rep.valid,
+                "passport_sha256": rep.passport_sha256,
+                "checks": rep.checks,
+                "errors": rep.errors,
             },
             indent=2,
+            ensure_ascii=False,
         )
     )
-    return 0 if status == "ACCEPTED" else 1
+    return 0 if rep.valid else 1
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Deterministic Forensic Passport tamper & verification challenge."
     )
     parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path("."),
+        help="Repository root path.",
+    )
+    parser.add_argument(
+        "--live-repo-root",
+        type=Path,
+        default=None,
+        help="Optional live repository root to verify frozen baseline files.",
+    )
+    parser.add_argument(
         "--export-sample",
         type=Path,
-        help="Write a valid signed sample passport JSON to this path.",
+        default=None,
+        help="Export a signed sample passport JSON to this path.",
     )
     parser.add_argument(
         "--verify-file",
         type=Path,
-        help="Verify a passport JSON file (try altering a byte and re-running).",
+        default=None,
+        help="Verify a passport JSON file.",
     )
     parser.add_argument(
         "--key",
@@ -140,35 +186,28 @@ def main() -> int:
         help="Witness key string.",
     )
     parser.add_argument(
-        "--seq",
-        type=int,
-        default=1,
-        help="Expected sequence number.",
-    )
-    parser.add_argument(
-        "--baseline",
-        type=str,
-        default=DEFAULT_BASELINE,
-        help="Expected frozen baseline identifier.",
-    )
-    parser.add_argument(
         "--state",
         type=str,
         default="verified",
-        help="State label used when exporting a sample passport.",
+        help="State label for exported sample evidence.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--strict-baseline",
+        action="store_true",
+        help="Require certified baseline hashes to match.",
+    )
+    args = parser.parse_args(argv)
 
+    repo_root = args.repo_root.resolve()
     key_bytes = args.key.encode("utf-8")
 
     if args.export_sample:
-        sample = build_sample_passport(
+        sample = build_forensic_passport(
+            repo_root=repo_root,
+            ephemeral_payload=_sample_evidence(args.state),
             witness_key=key_bytes,
-            baseline=args.baseline,
-            seq=args.seq,
-            state=args.state,
         )
-        args.export_sample.write_text(json.dumps(sample, indent=2), encoding="utf-8")
+        export_passport(args.export_sample, sample)
         print(f"[EXPORTED] {args.export_sample}")
         return 0
 
@@ -176,13 +215,12 @@ def main() -> int:
         return verify_external_file(
             file_path=args.verify_file,
             witness_key=key_bytes,
-            seq=args.seq,
-            baseline=args.baseline,
+            require_frozen_baseline=args.strict_baseline,
+            live_repo_root=args.live_repo_root.resolve() if args.live_repo_root else None,
         )
 
-    return run_builtin_challenge(witness_key=key_bytes, baseline=args.baseline)
+    return run_builtin_challenge(repo_root=repo_root, witness_key=key_bytes)
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
