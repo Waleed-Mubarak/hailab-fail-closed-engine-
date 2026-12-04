@@ -28,7 +28,7 @@ jobs:
 
       - name: Compile check Python files
         run: |
-          python -m py_compile tools/verify_bundle_adversarial.py tools/mcp_fail_closed_gate.py tools/forensic_passport.py
+          python -m py_compile tools/verify_bundle_adversarial.py tools/mcp_fail_closed_gate.py tools/forensic_passport.py tools/standalone_verifier.py
 
       - name: Run adversarial verification tests
         run: |
@@ -139,12 +139,11 @@ jobs:
           print("Refusal #2 summary:", json.dumps(data2, ensure_ascii=False))
           print("Refusal #3 summary:", json.dumps(data3, ensure_ascii=False))
 
-          # 1. Verify authentic passport
+          # 1. Verify authentic passport via standalone verifier
           verify_proc = subprocess.run(
               [
                   sys.executable,
-                  "tools/forensic_passport.py",
-                  "verify",
+                  "tools/standalone_verifier.py",
                   passport_file,
                   "--witness-key-hex",
                   witness_hex,
@@ -153,12 +152,15 @@ jobs:
               ],
               text=True,
               capture_output=True,
-              check=True,
+              check=False,
+          )
+          assert verify_proc.returncode == 0, (
+              f"Standalone verifier returned {verify_proc.returncode}: {verify_proc.stdout} {verify_proc.stderr}"
           )
           report = json.loads(verify_proc.stdout)
           assert report.get("valid") is True, f"Passport verification failed: {report}"
 
-          # 2. Tamper with a copy and assert fail-closed rejection (valid is False)
+          # 2. Tamper with a copy and assert fail-closed rejection (returncode == 2 and valid is False)
           doc = json.loads(Path(passport_file).read_text(encoding="utf-8"))
           if isinstance(doc.get("seal"), dict) and "passport_sha256" in doc["seal"]:
               doc["seal"]["passport_sha256"] = "0" * 64
@@ -169,8 +171,7 @@ jobs:
               tamper_proc = subprocess.run(
                   [
                       sys.executable,
-                      "tools/forensic_passport.py",
-                      "verify",
+                      "tools/standalone_verifier.py",
                       passport_file,
                       "--witness-key-hex",
                       wrong_key,
@@ -182,8 +183,8 @@ jobs:
                   check=False,
               )
               tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
-              assert tamper_report.get("valid") is False, (
-                  f"Expected tampered verification to be invalid, got: {tamper_report}"
+              assert tamper_proc.returncode == 2 and tamper_report.get("valid") is False, (
+                  f"Expected tampered verification to return 2 with valid=False, got rc={tamper_proc.returncode}: {tamper_report}"
               )
               doc = None
 
@@ -195,8 +196,7 @@ jobs:
               tamper_proc = subprocess.run(
                   [
                       sys.executable,
-                      "tools/forensic_passport.py",
-                      "verify",
+                      "tools/standalone_verifier.py",
                       tampered_passport_file,
                       "--witness-key-hex",
                       witness_hex,
@@ -208,9 +208,9 @@ jobs:
                   check=False,
               )
               tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
-              assert tamper_report.get("valid") is False, (
-                  f"Expected tampered passport to be invalid, got: {tamper_report}"
+              assert tamper_proc.returncode == 2 and tamper_report.get("valid") is False, (
+                  f"Expected tampered passport to return 2 with valid=False, got rc={tamper_proc.returncode}: {tamper_report}"
               )
 
-          print("MCP Fail-Closed Gate, valid passport, and tamper rejection verified successfully.")
+          print("MCP Fail-Closed Gate, standalone verifier, valid passport, and tamper rejection verified successfully.")
           EOF
