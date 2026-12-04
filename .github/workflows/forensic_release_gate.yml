@@ -160,34 +160,57 @@ jobs:
 
           # 2. Tamper with a copy and assert fail-closed rejection (valid is False)
           doc = json.loads(Path(passport_file).read_text(encoding="utf-8"))
-          if isinstance(doc.get("verification_summary"), dict):
-              doc["verification_summary"]["decision"] = "TAMPERED_DECISION"
+          if isinstance(doc.get("seal"), dict) and "passport_sha256" in doc["seal"]:
+              doc["seal"]["passport_sha256"] = "0" * 64
+          elif isinstance(doc.get("ephemeral_payload"), dict) and doc["ephemeral_payload"].get("records"):
+              doc["ephemeral_payload"]["records"][0]["reasons"] = ["TAMPERED_REASON"]
           else:
-              doc["tampered_field"] = "TAMPERED_VALUE"
-          Path(tampered_passport_file).write_text(
-              json.dumps(doc, indent=2, ensure_ascii=False) + "\n",
-              encoding="utf-8",
-          )
+              wrong_key = "ff" * 32
+              tamper_proc = subprocess.run(
+                  [
+                      sys.executable,
+                      "tools/forensic_passport.py",
+                      "verify",
+                      passport_file,
+                      "--witness-key-hex",
+                      wrong_key,
+                      "--live-repo-root",
+                      ".",
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
+              assert tamper_report.get("valid") is False, (
+                  f"Expected tampered verification to be invalid, got: {tamper_report}"
+              )
+              doc = None
 
-          tamper_proc = subprocess.run(
-              [
-                  sys.executable,
-                  "tools/forensic_passport.py",
-                  "verify",
-                  tampered_passport_file,
-                  "--witness-key-hex",
-                  witness_hex,
-                  "--live-repo-root",
-                  ".",
-              ],
-              text=True,
-              capture_output=True,
-              check=False,
-          )
-          tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
-          assert tamper_report.get("valid") is False, (
-              f"Expected tampered passport to be invalid, got: {tamper_report}"
-          )
+          if doc is not None:
+              Path(tampered_passport_file).write_text(
+                  json.dumps(doc, indent=2, ensure_ascii=False) + "\n",
+                  encoding="utf-8",
+              )
+              tamper_proc = subprocess.run(
+                  [
+                      sys.executable,
+                      "tools/forensic_passport.py",
+                      "verify",
+                      tampered_passport_file,
+                      "--witness-key-hex",
+                      witness_hex,
+                      "--live-repo-root",
+                      ".",
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
+              assert tamper_report.get("valid") is False, (
+                  f"Expected tampered passport to be invalid, got: {tamper_report}"
+              )
 
           print("MCP Fail-Closed Gate, valid passport, and tamper rejection verified successfully.")
           EOF
