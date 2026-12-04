@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["main"]
 
+env:
+  PYTHONPATH: .
+
 jobs:
   forensic-fail-closed-gate:
     runs-on: ubuntu-latest
@@ -25,11 +28,11 @@ jobs:
 
       - name: Compile check Python files
         run: |
-          python -m py_compile tools/verify_bundle_adversarial.py
+          python -m py_compile tools/verify_bundle_adversarial.py tools/mcp_fail_closed_gate.py tools/forensic_passport.py
 
       - name: Run adversarial verification tests
         run: |
-          PYTHONPATH=. python -m unittest discover -s tools -p "*adversarial*.py" -v
+          python -m unittest discover -s tools -p "*adversarial*.py" -v
 
       - name: Verify latest bundle & ledger if present
         run: |
@@ -58,4 +61,133 @@ jobs:
 
           res = subprocess.run(cmd, check=False)
           sys.exit(res.returncode)
+          EOF
+
+      - name: Verify MCP Fail-Closed Gate & Forensic Passport
+        env:
+          HAILAB_WITNESS_KEY_HEX: ${{ secrets.HAILAB_WITNESS_KEY_HEX || '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff' }}
+        run: |
+          python - << 'EOF'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          rpc_requests = "\n".join([
+              json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": 1,
+                  "method": "tools/call",
+                  "params": {"name": "check_service_status", "arguments": {"service": "fail-closed-engine"}},
+              }),
+              json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": 2,
+                  "method": "tools/call",
+                  "params": {"name": "read_repo_file", "arguments": {"path": "../../etc/passwd"}},
+              }),
+              json.dumps({
+                  "jsonrpc": "2.0",
+                  "id": 3,
+                  "method": "tools/call",
+                  "params": {"name": "shell_exec", "arguments": {"cmd": "rm -rf /"}},
+              }),
+          ]) + "\n"
+
+          witness_hex = os.environ["HAILAB_WITNESS_KEY_HEX"]
+          ledger_file = "/tmp/ci_refusal_ledger.jsonl"
+          passport_file = "/tmp/ci_gate_passport.json"
+          tampered_passport_file = "/tmp/ci_gate_passport_tampered.json"
+
+          gate_proc = subprocess.run(
+              [
+                  sys.executable,
+                  "tools/mcp_fail_closed_gate.py",
+                  "--repo-root",
+                  ".",
+                  "--ledger",
+                  ledger_file,
+                  "--passport-out",
+                  passport_file,
+                  "--witness-key-hex",
+                  witness_hex,
+              ],
+              input=rpc_requests,
+              text=True,
+              capture_output=True,
+              check=True,
+          )
+
+          responses = [json.loads(line) for line in gate_proc.stdout.strip().splitlines() if line.strip()]
+          assert len(responses) == 3, f"Expected 3 JSON-RPC responses, got {len(responses)}"
+
+          if "error" in responses[0]:
+              print("INFO: id=1 was fail-closed refused (check frozen baseline status):", json.dumps(responses[0]["error"], ensure_ascii=False))
+          assert "result" in responses[0], f"Expected allowed result on id=1, got {responses[0]}"
+          assert "error" in responses[1], f"Expected fail-closed refusal on id=2, got {responses[1]}"
+          assert "error" in responses[2], f"Expected fail-closed refusal on id=3, got {responses[2]}"
+
+          data2 = responses[1]["error"].get("data", {})
+          data3 = responses[2]["error"].get("data", {})
+          seq2 = data2.get("refusal_seq")
+          seq3 = data3.get("refusal_seq")
+          assert seq2 is not None and seq3 is not None and seq3 > seq2, (
+              f"Expected increasing refusal_seq, got seq2={seq2}, seq3={seq3}"
+          )
+
+          print("Refusal #2 summary:", json.dumps(data2, ensure_ascii=False))
+          print("Refusal #3 summary:", json.dumps(data3, ensure_ascii=False))
+
+          # 1. Verify authentic passport
+          verify_proc = subprocess.run(
+              [
+                  sys.executable,
+                  "tools/forensic_passport.py",
+                  "verify",
+                  passport_file,
+                  "--witness-key-hex",
+                  witness_hex,
+                  "--live-repo-root",
+                  ".",
+              ],
+              text=True,
+              capture_output=True,
+              check=True,
+          )
+          report = json.loads(verify_proc.stdout)
+          assert report.get("valid") is True, f"Passport verification failed: {report}"
+
+          # 2. Tamper with a copy and assert fail-closed rejection (valid is False)
+          doc = json.loads(Path(passport_file).read_text(encoding="utf-8"))
+          if isinstance(doc.get("verification_summary"), dict):
+              doc["verification_summary"]["decision"] = "TAMPERED_DECISION"
+          else:
+              doc["tampered_field"] = "TAMPERED_VALUE"
+          Path(tampered_passport_file).write_text(
+              json.dumps(doc, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+
+          tamper_proc = subprocess.run(
+              [
+                  sys.executable,
+                  "tools/forensic_passport.py",
+                  "verify",
+                  tampered_passport_file,
+                  "--witness-key-hex",
+                  witness_hex,
+                  "--live-repo-root",
+                  ".",
+              ],
+              text=True,
+              capture_output=True,
+              check=False,
+          )
+          tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
+          assert tamper_report.get("valid") is False, (
+              f"Expected tampered passport to be invalid, got: {tamper_report}"
+          )
+
+          print("MCP Fail-Closed Gate, valid passport, and tamper rejection verified successfully.")
           EOF
