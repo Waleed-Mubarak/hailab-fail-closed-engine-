@@ -28,7 +28,7 @@ jobs:
 
       - name: Compile check Python files
         run: |
-          python -m py_compile tools/verify_bundle_adversarial.py tools/mcp_fail_closed_gate.py tools/forensic_passport.py tools/standalone_verifier.py tools/mcp_agent_demo.py
+          python -m py_compile tools/verify_bundle_adversarial.py tools/mcp_fail_closed_gate.py tools/forensic_passport.py tools/standalone_verifier.py tools/mcp_agent_demo.py tools/export_audit_bundle.py tools/verify_audit_bundle.py
 
       - name: Run adversarial verification tests
         run: |
@@ -224,3 +224,80 @@ jobs:
             --ledger /tmp/ci_mcp_agent_demo_ledger.jsonl \
             --passport-out /tmp/ci_mcp_agent_demo_passport.json \
             --witness-key-hex "$HAILAB_WITNESS_KEY_HEX"
+
+      - name: Export & Verify Forensic Audit Bundle
+        env:
+          HAILAB_WITNESS_KEY_HEX: ${{ secrets.HAILAB_WITNESS_KEY_HEX || '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff' }}
+        run: |
+          python - << 'EOF'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          from pathlib import Path
+
+          witness_hex = os.environ["HAILAB_WITNESS_KEY_HEX"]
+          bundle_path = Path("/tmp/ci_forensic_audit_bundle.tar.gz")
+          tampered_bundle_path = Path("/tmp/ci_forensic_audit_bundle_tampered.tar.gz")
+
+          subprocess.run(
+              [
+                  sys.executable,
+                  "tools/export_audit_bundle.py",
+                  "--passport",
+                  "/tmp/ci_mcp_agent_demo_passport.json",
+                  "--ledger",
+                  "/tmp/ci_mcp_agent_demo_ledger.jsonl",
+                  "--repo-root",
+                  ".",
+                  "--witness-key-hex",
+                  witness_hex,
+                  "--out",
+                  str(bundle_path),
+              ],
+              check=True,
+          )
+
+          # 1. Verify authentic audit bundle
+          verify_proc = subprocess.run(
+              [sys.executable, "tools/verify_audit_bundle.py", str(bundle_path)],
+              text=True,
+              capture_output=True,
+              check=False,
+          )
+          assert verify_proc.returncode == 0, (
+              f"Audit bundle verification failed ({verify_proc.returncode}): {verify_proc.stdout} {verify_proc.stderr}"
+          )
+          report = json.loads(verify_proc.stdout)
+          assert report.get("valid") is True, f"Expected valid audit bundle, got: {report}"
+          print("Authentic audit bundle verified:", json.dumps(report, ensure_ascii=False))
+
+          # 2. Tamper with a file inside a copy of the bundle and assert rejection (returncode == 2)
+          with tempfile.TemporaryDirectory(prefix="hailab_tamper_bundle_") as tmpdir:
+              tmp_path = Path(tmpdir)
+              with tarfile.open(bundle_path, "r:gz") as tar:
+                  tar.extractall(path=tmp_path)
+
+              target_file = tmp_path / "refusal_ledger.jsonl"
+              if target_file.exists():
+                  with target_file.open("a", encoding="utf-8") as f:
+                      f.write('{"tampered": true}\n')
+
+              with tarfile.open(tampered_bundle_path, "w:gz") as tar:
+                  for item in sorted(tmp_path.iterdir()):
+                      tar.add(item, arcname=item.name)
+
+          tamper_proc = subprocess.run(
+              [sys.executable, "tools/verify_audit_bundle.py", str(tampered_bundle_path)],
+              text=True,
+              capture_output=True,
+              check=False,
+          )
+          tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
+          assert tamper_proc.returncode == 2 and tamper_report.get("valid") is False, (
+              f"Expected tampered bundle to fail with rc=2, got rc={tamper_proc.returncode}: {tamper_report}"
+          )
+          print("Tampered audit bundle rejected as expected:", json.dumps(tamper_report, ensure_ascii=False))
+          EOF
