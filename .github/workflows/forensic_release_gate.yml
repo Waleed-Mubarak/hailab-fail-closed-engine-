@@ -28,7 +28,7 @@ jobs:
 
       - name: Compile check Python files
         run: |
-          python -m py_compile tools/verify_bundle_adversarial.py tools/mcp_fail_closed_gate.py tools/forensic_passport.py tools/standalone_verifier.py
+          python -m py_compile tools/verify_bundle_adversarial.py tools/mcp_fail_closed_gate.py tools/forensic_passport.py tools/standalone_verifier.py tools/mcp_agent_demo.py
 
       - name: Run adversarial verification tests
         run: |
@@ -214,3 +214,13 @@ jobs:
 
           print("MCP Fail-Closed Gate, standalone verifier, valid passport, and tamper rejection verified successfully.")
           EOF
+
+      - name: Run MCP Agent Demo & Verify Passport
+        env:
+          HAILAB_WITNESS_KEY_HEX: ${{ secrets.HAILAB_WITNESS_KEY_HEX || '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff' }}
+        run: |
+          python tools/mcp_agent_demo.py \
+            --repo-root . \
+            --ledger /tmp/ci_mcp_agent_demo_ledger.jsonl \
+            --passport-out /tmp/ci_mcp_agent_demo_passport.json \
+            --witness-key-hex "$HAILAB_WITNESS_KEY_HEX"
