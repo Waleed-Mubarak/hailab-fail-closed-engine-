@@ -225,7 +225,7 @@ jobs:
             --passport-out /tmp/ci_mcp_agent_demo_passport.json \
             --witness-key-hex "$HAILAB_WITNESS_KEY_HEX"
 
-      - name: Export & Verify Forensic Audit Bundle
+      - name: Export & Verify Forensic Audit Bundle (Ed25519)
         env:
           HAILAB_WITNESS_KEY_HEX: ${{ secrets.HAILAB_WITNESS_KEY_HEX || '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff' }}
         run: |
@@ -237,67 +237,132 @@ jobs:
           import tarfile
           import tempfile
           from pathlib import Path
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
           witness_hex = os.environ["HAILAB_WITNESS_KEY_HEX"]
           bundle_path = Path("/tmp/ci_forensic_audit_bundle.tar.gz")
           tampered_bundle_path = Path("/tmp/ci_forensic_audit_bundle_tampered.tar.gz")
 
-          subprocess.run(
-              [
-                  sys.executable,
-                  "tools/export_audit_bundle.py",
-                  "--passport",
-                  "/tmp/ci_mcp_agent_demo_passport.json",
-                  "--ledger",
-                  "/tmp/ci_mcp_agent_demo_ledger.jsonl",
-                  "--repo-root",
-                  ".",
-                  "--witness-key-hex",
-                  witness_hex,
-                  "--out",
-                  str(bundle_path),
-              ],
-              check=True,
-          )
+          with tempfile.TemporaryDirectory(prefix="hailab_ed25519_ci_") as keydir:
+              keydir_path = Path(keydir)
+              priv = Ed25519PrivateKey.generate()
+              other_pub = Ed25519PrivateKey.generate().public_key()
 
-          # 1. Verify authentic audit bundle
-          verify_proc = subprocess.run(
-              [sys.executable, "tools/verify_audit_bundle.py", str(bundle_path)],
-              text=True,
-              capture_output=True,
-              check=False,
-          )
-          assert verify_proc.returncode == 0, (
-              f"Audit bundle verification failed ({verify_proc.returncode}): {verify_proc.stdout} {verify_proc.stderr}"
-          )
-          report = json.loads(verify_proc.stdout)
-          assert report.get("valid") is True, f"Expected valid audit bundle, got: {report}"
-          print("Authentic audit bundle verified:", json.dumps(report, ensure_ascii=False))
+              priv_pem = keydir_path / "signer.key"
+              pub_pem = keydir_path / "signer.pub"
+              other_pub_pem = keydir_path / "other.pub"
 
-          # 2. Tamper with a file inside a copy of the bundle and assert rejection (returncode == 2)
-          with tempfile.TemporaryDirectory(prefix="hailab_tamper_bundle_") as tmpdir:
-              tmp_path = Path(tmpdir)
-              with tarfile.open(bundle_path, "r:gz") as tar:
-                  tar.extractall(path=tmp_path)
+              priv_pem.write_bytes(
+                  priv.private_bytes(
+                      encoding=serialization.Encoding.PEM,
+                      format=serialization.PrivateFormat.PKCS8,
+                      encryption_algorithm=serialization.NoEncryption(),
+                  )
+              )
+              pub_pem.write_bytes(
+                  priv.public_key().public_bytes(
+                      encoding=serialization.Encoding.PEM,
+                      format=serialization.PublicFormat.SubjectPublicKeyInfo,
+                  )
+              )
+              other_pub_pem.write_bytes(
+                  other_pub.public_bytes(
+                      encoding=serialization.Encoding.PEM,
+                      format=serialization.PublicFormat.SubjectPublicKeyInfo,
+                  )
+              )
 
-              target_file = tmp_path / "refusal_ledger.jsonl"
-              if target_file.exists():
-                  with target_file.open("a", encoding="utf-8") as f:
-                      f.write('{"tampered": true}\n')
+              subprocess.run(
+                  [
+                      sys.executable,
+                      "tools/export_audit_bundle.py",
+                      "--passport",
+                      "/tmp/ci_mcp_agent_demo_passport.json",
+                      "--ledger",
+                      "/tmp/ci_mcp_agent_demo_ledger.jsonl",
+                      "--repo-root",
+                      ".",
+                      "--witness-key-hex",
+                      witness_hex,
+                      "--signing-key-pem",
+                      str(priv_pem),
+                      "--out",
+                      str(bundle_path),
+                  ],
+                  check=True,
+              )
 
-              with tarfile.open(tampered_bundle_path, "w:gz") as tar:
-                  for item in sorted(tmp_path.iterdir()):
-                      tar.add(item, arcname=item.name)
+              # 1. Verify authentic signed audit bundle with matching Ed25519 public key
+              verify_proc = subprocess.run(
+                  [
+                      sys.executable,
+                      "tools/verify_audit_bundle.py",
+                      str(bundle_path),
+                      "--public-key-pem",
+                      str(pub_pem),
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              assert verify_proc.returncode == 0, (
+                  f"Signed audit bundle verification failed ({verify_proc.returncode}): {verify_proc.stdout} {verify_proc.stderr}"
+              )
+              report = json.loads(verify_proc.stdout)
+              assert report.get("valid") is True and report.get("signature_verified") is True, (
+                  f"Expected valid signed audit bundle, got: {report}"
+              )
+              print("Authentic Ed25519-signed audit bundle verified:", json.dumps(report, ensure_ascii=False))
 
-          tamper_proc = subprocess.run(
-              [sys.executable, "tools/verify_audit_bundle.py", str(tampered_bundle_path)],
-              text=True,
-              capture_output=True,
-              check=False,
-          )
-          tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
-          assert tamper_proc.returncode == 2 and tamper_report.get("valid") is False, (
-              f"Expected tampered bundle to fail with rc=2, got rc={tamper_proc.returncode}: {tamper_report}"
-          )
-          print("Tampered audit bundle rejected as expected:", json.dumps(tamper_report, ensure_ascii=False))
+              # 2. Reject bundle when verified against a different public key
+              wrong_key_proc = subprocess.run(
+                  [
+                      sys.executable,
+                      "tools/verify_audit_bundle.py",
+                      str(bundle_path),
+                      "--public-key-pem",
+                      str(other_pub_pem),
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              wrong_key_report = json.loads(wrong_key_proc.stdout) if wrong_key_proc.stdout.strip() else {}
+              assert wrong_key_proc.returncode == 2 and wrong_key_report.get("valid") is False, (
+                  f"Expected wrong public key to fail with rc=2, got rc={wrong_key_proc.returncode}: {wrong_key_report}"
+              )
+
+              # 3. Tamper with a file inside a copy of the bundle and assert rejection (returncode == 2)
+              with tempfile.TemporaryDirectory(prefix="hailab_tamper_bundle_") as tmpdir:
+                  tmp_path = Path(tmpdir)
+                  with tarfile.open(bundle_path, "r:gz") as tar:
+                      tar.extractall(path=tmp_path)
+
+                  target_file = tmp_path / "refusal_ledger.jsonl"
+                  if target_file.exists():
+                      with target_file.open("a", encoding="utf-8") as f:
+                          f.write('{"tampered": true}\n')
+
+                  with tarfile.open(tampered_bundle_path, "w:gz") as tar:
+                      for item in sorted(tmp_path.iterdir()):
+                          tar.add(item, arcname=item.name)
+
+              tamper_proc = subprocess.run(
+                  [
+                      sys.executable,
+                      "tools/verify_audit_bundle.py",
+                      str(tampered_bundle_path),
+                      "--public-key-pem",
+                      str(pub_pem),
+                  ],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              tamper_report = json.loads(tamper_proc.stdout) if tamper_proc.stdout.strip() else {}
+              assert tamper_proc.returncode == 2 and tamper_report.get("valid") is False, (
+                  f"Expected tampered signed bundle to fail with rc=2, got rc={tamper_proc.returncode}: {tamper_report}"
+              )
+              print("Tampered and wrong-key audit bundles rejected as expected:", json.dumps(tamper_report, ensure_ascii=False))
           EOF
