@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import hmac
 import json
 import sys
 from pathlib import Path
@@ -42,6 +41,10 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _compute_receipt_hash(payload: dict[str, Any]) -> str:
+    return _sha256_text(_canonical_json(payload))
+
+
 class PersistentRefusalLedger:
     """سجل رفض مستمر على القرص يحافظ على تسلسل التجزئة وقاعدة التصفير."""
 
@@ -54,10 +57,39 @@ class PersistentRefusalLedger:
     def _load_existing(self) -> None:
         if not self.ledger_path.exists():
             return
-        for line in self.ledger_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                self.records.append(json.loads(line))
+
+        expected_seq = 0
+        expected_prev_hash: str | None = None
+
+        for line_no, raw_line in enumerate(self.ledger_path.read_text(encoding="utf-8").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Corrupted refusal ledger at line {line_no}") from exc
+
+            if not isinstance(rec, dict):
+                raise ValueError(f"Invalid record type at line {line_no}")
+
+            seq = rec.get("seq")
+            prev_hash = rec.get("prev_receipt_hash")
+            stored_hash = rec.get("receipt_hash")
+
+            if seq != expected_seq:
+                raise ValueError(f"Ledger sequence mismatch at line {line_no}: expected {expected_seq}, got {seq}")
+            if prev_hash != expected_prev_hash:
+                raise ValueError(f"Ledger prev_receipt_hash mismatch at line {line_no}")
+
+            payload = {k: v for k, v in rec.items() if k != "receipt_hash"}
+            recomputed_hash = _compute_receipt_hash(payload)
+            if not isinstance(stored_hash, str) or stored_hash != recomputed_hash:
+                raise ValueError(f"Ledger receipt_hash mismatch at line {line_no}")
+
+            self.records.append(rec)
+            expected_seq += 1
+            expected_prev_hash = stored_hash
 
     def _last_hash(self) -> str | None:
         if not self.records:
@@ -85,7 +117,7 @@ class PersistentRefusalLedger:
             "reasons": reasons,
             "prev_receipt_hash": prev_hash,
         }
-        receipt_hash = _sha256_text(_canonical_json(payload))
+        receipt_hash = _compute_receipt_hash(payload)
         record = {**payload, "receipt_hash": receipt_hash}
 
         self.records.append(record)
@@ -96,13 +128,18 @@ class PersistentRefusalLedger:
 
 def _tool_read_repo_file(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
     rel_path = str(args.get("path", ""))
-    target = (repo_root / rel_path).resolve()
-    if repo_root.resolve() not in target.parents and target != repo_root.resolve():
+    resolved_root = repo_root.resolve()
+    target = (resolved_root / rel_path).resolve()
+    if resolved_root not in target.parents and target != resolved_root:
         raise PermissionError("PATH_OUTSIDE_REPO_ROOT")
     if not target.exists() or not target.is_file():
         raise FileNotFoundError("FILE_NOT_FOUND")
     content = target.read_text(encoding="utf-8", errors="replace")
-    return {"path": rel_path, "bytes": len(content.encode("utf-8")), "preview": content[:300]}
+    return {
+        "path": target.relative_to(resolved_root).as_posix(),
+        "bytes": len(content.encode("utf-8")),
+        "preview": content[:300],
+    }
 
 
 def _tool_check_service_status(args: dict[str, Any], _repo_root: Path) -> dict[str, Any]:
@@ -126,26 +163,35 @@ class FailClosedMCPGate:
         witness_key: bytes,
     ) -> None:
         self.repo_root = repo_root.resolve()
-        self.ledger = PersistentRefusalLedger(ledger_path)
         self.passport_out = passport_out
         self.witness_key = witness_key
+        self.ledger: PersistentRefusalLedger | None = None
+        self.ledger_corrupted = False
+        self.ledger_error: str | None = None
+
+        try:
+            self.ledger = PersistentRefusalLedger(ledger_path)
+        except ValueError as exc:
+            self.ledger_corrupted = True
+            self.ledger_error = str(exc)
 
     def _evaluate_request(self, tool_name: str, arguments: dict[str, Any]) -> list[str]:
         reasons: list[str] = []
 
-        # 1. فحص سلامة الأساس المجمّد الحي في المستودع
+        if self.ledger_corrupted:
+            reasons.append(f"CORRUPTED_LEDGER_LOCKED:{self.ledger_error}")
+            return reasons
+
         baseline_status = inspect_frozen_baseline(self.repo_root)
         for scope_key, info in baseline_status.items():
             if not info.get("matched"):
                 reasons.append(f"FROZEN_BASELINE_DRIFT:{scope_key}:{info.get('status')}")
 
-        # 2. التحقق من السماح للأداة
         policy = ALLOWED_TOOLS.get(tool_name)
         if policy is None:
             reasons.append(f"TOOL_NOT_ALLOWED:{tool_name}")
             return reasons
 
-        # 3. فحص المدخلات ضد الأنماط الخطرة
         serialized_args = _canonical_json(arguments)
         if len(serialized_args) > policy["max_path_len"] * 4:
             reasons.append("ARGUMENTS_TOO_LARGE")
@@ -155,6 +201,14 @@ class FailClosedMCPGate:
             if bad.lower() in lowered:
                 reasons.append(f"FORBIDDEN_PATTERN:{bad}")
 
+        if tool_name == "read_repo_file":
+            rel_path = str(arguments.get("path", ""))
+            if len(rel_path) > policy["max_path_len"]:
+                reasons.append("PATH_TOO_LONG")
+            target = (self.repo_root / rel_path).resolve()
+            if self.repo_root not in target.parents and target != self.repo_root:
+                reasons.append("PATH_OUTSIDE_REPO_ROOT")
+
         return reasons
 
     def handle_rpc_message(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -162,7 +216,8 @@ class FailClosedMCPGate:
         method = msg.get("method")
 
         if method == "ping":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"status": "ok", "mode": "fail-closed"}}
+            state = "locked_corrupted_ledger" if self.ledger_corrupted else "fail-closed"
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"status": "ok", "mode": state}}
 
         if method != "tools/call":
             return {
@@ -180,6 +235,21 @@ class FailClosedMCPGate:
         reasons = self._evaluate_request(tool_name, arguments)
 
         if reasons:
+            if self.ledger_corrupted or self.ledger is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {
+                        "code": -32001,
+                        "message": "FAIL_CLOSED_EXECUTION_REFUSED",
+                        "data": {
+                            "reasons": reasons,
+                            "ledger_locked": True,
+                            "ledger_error": self.ledger_error,
+                        },
+                    },
+                }
+
             record = self.ledger.append_refusal(
                 tool_name=tool_name,
                 arguments=arguments,
@@ -247,11 +317,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--witness-key-hex", default="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
     args = parser.parse_args(argv)
 
+    try:
+        witness_key = bytes.fromhex(args.witness_key_hex.strip())
+    except ValueError as exc:
+        raise SystemExit(f"Invalid --witness-key-hex: {exc}") from exc
+
     gate = FailClosedMCPGate(
         repo_root=args.repo_root,
         ledger_path=args.ledger,
         passport_out=args.passport_out,
-        witness_key=bytes.fromhex(args.witness_key_hex),
+        witness_key=witness_key,
     )
 
     for raw_line in sys.stdin:
