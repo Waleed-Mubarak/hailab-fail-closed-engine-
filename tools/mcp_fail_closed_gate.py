@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Real Fail-Closed JSON-RPC / MCP Tool Gate for AI Agents.
-Intercepts tool calls over stdin/stdout, enforces frozen baseline & policy checks,
+Intercepts tool calls over stdin/stdout, enforces frozen baseline & signed policy checks,
 maintains a persistent hash-chained refusal ledger, and issues Forensic Passports.
 """
 
@@ -20,8 +20,13 @@ from tools.forensic_passport import (
     verify_forensic_passport,
 )
 
+try:
+    from tools import policy_signer as _policy_signer
+except Exception:
+    _policy_signer = None
 
-ALLOWED_TOOLS: dict[str, dict[str, Any]] = {
+
+DEFAULT_ALLOWED_TOOLS: dict[str, dict[str, Any]] = {
     "read_repo_file": {
         "max_path_len": 200,
         "forbidden_substrings": ["..", "/etc/", "/root/", "~/.ssh", "id_rsa"],
@@ -43,6 +48,78 @@ def _sha256_text(text: str) -> str:
 
 def _compute_receipt_hash(payload: dict[str, Any]) -> str:
     return _sha256_text(_canonical_json(payload))
+
+
+def _compute_policy_sha256(policy_obj: dict[str, Any]) -> str:
+    if _policy_signer is not None:
+        for fn_name in ("compute_policy_sha256", "policy_sha256"):
+            fn = getattr(_policy_signer, fn_name, None)
+            if callable(fn):
+                try:
+                    res = fn(policy_obj)
+                    if isinstance(res, str) and res:
+                        return res
+                except TypeError:
+                    canon = _canonical_json(policy_obj).encode("utf-8")
+                    res = fn(canon)
+                    if isinstance(res, str) and res:
+                        return res
+    return _sha256_text(_canonical_json(policy_obj))
+
+
+def _verify_policy_signature(
+    *,
+    policy_path: Path,
+    sig_path: Path | None,
+    public_key_path: Path | None,
+) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+
+    if sig_path is None or not sig_path.is_file():
+        errors.append("MISSING_POLICY_SIGNATURE")
+    if public_key_path is None or not public_key_path.is_file():
+        errors.append("MISSING_POLICY_PUBLIC_KEY")
+    if errors:
+        return False, errors
+
+    if _policy_signer is None:
+        return False, ["POLICY_SIGNER_UNAVAILABLE"]
+
+    verify_fn = getattr(_policy_signer, "verify_policy", None)
+    if not callable(verify_fn):
+        return False, ["VERIFY_POLICY_FN_MISSING"]
+
+    try:
+        outcome = verify_fn(policy_path, sig_path, public_key_path)
+    except TypeError:
+        outcome = verify_fn(
+            policy_path=policy_path,
+            sig_path=sig_path,
+            public_key_path=public_key_path,
+        )
+    except Exception as exc:
+        return False, [f"POLICY_VERIFY_EXCEPTION:{type(exc).__name__}:{exc}"]
+
+    if isinstance(outcome, tuple) and len(outcome) >= 1:
+        ok = bool(outcome[0])
+        report = outcome[1] if len(outcome) > 1 and isinstance(outcome[1], dict) else {}
+        rep_errors = report.get("errors")
+        if isinstance(rep_errors, list):
+            errors.extend(str(e) for e in rep_errors)
+        if not ok and not errors:
+            errors.append("POLICY_SIGNATURE_INVALID")
+        return ok and len(errors) == 0, errors
+
+    if isinstance(outcome, dict):
+        ok = bool(outcome.get("valid", outcome.get("signature_verified", False)))
+        rep_errors = outcome.get("errors")
+        if isinstance(rep_errors, list):
+            errors.extend(str(e) for e in rep_errors)
+        if not ok and not errors:
+            errors.append("POLICY_SIGNATURE_INVALID")
+        return ok and len(errors) == 0, errors
+
+    return False, ["UNEXPECTED_POLICY_VERIFY_RESULT"]
 
 
 class PersistentRefusalLedger:
@@ -161,19 +238,114 @@ class FailClosedMCPGate:
         ledger_path: Path,
         passport_out: Path,
         witness_key: bytes,
+        policy_path: Path | None = None,
+        policy_sig_path: Path | None = None,
+        policy_public_key_path: Path | None = None,
+        require_policy_signature: bool = False,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.passport_out = passport_out
         self.witness_key = witness_key
+        self.policy_path = policy_path
+        self.policy_sig_path = policy_sig_path
+        self.policy_public_key_path = policy_public_key_path
+        self.require_policy_signature = require_policy_signature
+
         self.ledger: PersistentRefusalLedger | None = None
         self.ledger_corrupted = False
         self.ledger_error: str | None = None
+
+        self.policy_obj: dict[str, Any] | None = None
+        self.policy_sha256: str | None = None
+        self.policy_verified = False
+        self.policy_errors: list[str] = []
+        self.session_calls = 0
 
         try:
             self.ledger = PersistentRefusalLedger(ledger_path)
         except ValueError as exc:
             self.ledger_corrupted = True
             self.ledger_error = str(exc)
+
+        self._load_and_verify_policy()
+
+    def _load_and_verify_policy(self) -> None:
+        if self.policy_path is None:
+            if self.require_policy_signature:
+                self.policy_errors.append("MISSING_POLICY_PATH")
+            return
+
+        resolved_policy = (
+            self.policy_path if self.policy_path.is_absolute() else (self.repo_root / self.policy_path)
+        )
+        if not resolved_policy.is_file():
+            self.policy_errors.append(f"MISSING_POLICY_FILE:{resolved_policy}")
+            return
+
+        try:
+            raw_obj = json.loads(resolved_policy.read_text(encoding="utf-8"))
+        except Exception as exc:
+            self.policy_errors.append(f"INVALID_POLICY_JSON:{exc}")
+            return
+
+        if not isinstance(raw_obj, dict):
+            self.policy_errors.append("POLICY_NOT_JSON_OBJECT")
+            return
+
+        self.policy_obj = raw_obj
+        self.policy_sha256 = _compute_policy_sha256(raw_obj)
+
+        sig_file = (
+            (self.policy_sig_path if self.policy_sig_path.is_absolute() else (self.repo_root / self.policy_sig_path))
+            if self.policy_sig_path is not None
+            else None
+        )
+        pub_file = (
+            (
+                self.policy_public_key_path
+                if self.policy_public_key_path.is_absolute()
+                else (self.repo_root / self.policy_public_key_path)
+            )
+            if self.policy_public_key_path is not None
+            else None
+        )
+
+        if self.require_policy_signature or sig_file is not None or pub_file is not None:
+            ok, sig_errors = _verify_policy_signature(
+                policy_path=resolved_policy,
+                sig_path=sig_file,
+                public_key_path=pub_file,
+            )
+            self.policy_verified = ok
+            if not ok:
+                self.policy_errors.extend(sig_errors)
+
+    def _tool_rules(self, tool_name: str) -> dict[str, Any] | None:
+        if self.policy_obj is not None:
+            denied = self.policy_obj.get("denied_tools") or []
+            if isinstance(denied, list) and tool_name in denied:
+                return None
+
+            allowed = self.policy_obj.get("allowed_tools") or []
+            if not isinstance(allowed, list) or tool_name not in allowed:
+                return None
+
+            base_rule = dict(DEFAULT_ALLOWED_TOOLS.get(tool_name, {}))
+            path_rules = self.policy_obj.get("path_rules")
+            if isinstance(path_rules, dict):
+                forbidden = path_rules.get("forbidden_patterns")
+                if isinstance(forbidden, list):
+                    existing = list(base_rule.get("forbidden_substrings", []))
+                    for pat in forbidden:
+                        if isinstance(pat, str) and pat not in existing:
+                            existing.append(pat)
+                    base_rule["forbidden_substrings"] = existing
+                prefixes = path_rules.get("allowed_prefixes")
+                if isinstance(prefixes, list):
+                    base_rule["allowed_prefixes"] = [p for p in prefixes if isinstance(p, str)]
+            return base_rule
+
+        return DEFAULT_ALLOWED_TOOLS.get(tool_name)
 
     def _evaluate_request(self, tool_name: str, arguments: dict[str, Any]) -> list[str]:
         reasons: list[str] = []
@@ -182,32 +354,56 @@ class FailClosedMCPGate:
             reasons.append(f"CORRUPTED_LEDGER_LOCKED:{self.ledger_error}")
             return reasons
 
+        if self.policy_errors:
+            reasons.extend(f"POLICY_ERROR:{err}" for err in self.policy_errors)
+            return reasons
+
         baseline_status = inspect_frozen_baseline(self.repo_root)
         for scope_key, info in baseline_status.items():
             if not info.get("matched"):
                 reasons.append(f"FROZEN_BASELINE_DRIFT:{scope_key}:{info.get('status')}")
 
-        policy = ALLOWED_TOOLS.get(tool_name)
-        if policy is None:
+        if self.policy_obj is not None:
+            limits = self.policy_obj.get("execution_limits")
+            if isinstance(limits, dict):
+                max_calls = limits.get("max_calls_per_session")
+                if isinstance(max_calls, int) and self.session_calls >= max_calls:
+                    reasons.append("MAX_CALLS_PER_SESSION_EXCEEDED")
+
+        policy_rule = self._tool_rules(tool_name)
+        if policy_rule is None:
             reasons.append(f"TOOL_NOT_ALLOWED:{tool_name}")
             return reasons
 
         serialized_args = _canonical_json(arguments)
-        if len(serialized_args) > policy["max_path_len"] * 4:
+        max_path_len = int(policy_rule.get("max_path_len", 200))
+        if len(serialized_args) > max_path_len * 4:
             reasons.append("ARGUMENTS_TOO_LARGE")
 
         lowered = serialized_args.lower()
-        for bad in policy["forbidden_substrings"]:
-            if bad.lower() in lowered:
+        for bad in policy_rule.get("forbidden_substrings", []):
+            if str(bad).lower() in lowered:
                 reasons.append(f"FORBIDDEN_PATTERN:{bad}")
 
         if tool_name == "read_repo_file":
-            rel_path = str(arguments.get("path", ""))
-            if len(rel_path) > policy["max_path_len"]:
+            rel_path = str(arguments.get("path", "")).lstrip("/")
+            if len(rel_path) > max_path_len:
                 reasons.append("PATH_TOO_LONG")
             target = (self.repo_root / rel_path).resolve()
             if self.repo_root not in target.parents and target != self.repo_root:
                 reasons.append("PATH_OUTSIDE_REPO_ROOT")
+            allowed_prefixes = policy_rule.get("allowed_prefixes")
+            if isinstance(allowed_prefixes, list) and allowed_prefixes:
+                norm_rel = target.relative_to(self.repo_root).as_posix() if self.repo_root in target.parents else ""
+                if not any(norm_rel.startswith(p) for p in allowed_prefixes):
+                    reasons.append("PATH_OUTSIDE_ALLOWED_PREFIXES")
+
+            if self.policy_obj is not None and target.is_file():
+                limits = self.policy_obj.get("execution_limits")
+                if isinstance(limits, dict):
+                    max_read_bytes = limits.get("max_read_bytes")
+                    if isinstance(max_read_bytes, int) and target.stat().st_size > max_read_bytes:
+                        reasons.append("MAX_READ_BYTES_EXCEEDED")
 
         return reasons
 
@@ -217,7 +413,16 @@ class FailClosedMCPGate:
 
         if method == "ping":
             state = "locked_corrupted_ledger" if self.ledger_corrupted else "fail-closed"
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"status": "ok", "mode": state}}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "status": "ok",
+                    "mode": state,
+                    "policy_sha256": self.policy_sha256,
+                    "policy_verified": self.policy_verified,
+                },
+            }
 
         if method != "tools/call":
             return {
@@ -232,6 +437,7 @@ class FailClosedMCPGate:
         if not isinstance(arguments, dict):
             arguments = {"raw_arguments": arguments}
 
+        self.session_calls += 1
         reasons = self._evaluate_request(tool_name, arguments)
 
         if reasons:
@@ -244,6 +450,8 @@ class FailClosedMCPGate:
                         "message": "FAIL_CLOSED_EXECUTION_REFUSED",
                         "data": {
                             "reasons": reasons,
+                            "policy_sha256": self.policy_sha256,
+                            "policy_verified": self.policy_verified,
                             "ledger_locked": True,
                             "ledger_error": self.ledger_error,
                         },
@@ -259,8 +467,18 @@ class FailClosedMCPGate:
             passport_doc = build_forensic_passport(
                 repo_root=self.repo_root,
                 ephemeral_payload={"records": self.ledger.records},
-                bundle_manifest={"gate": "mcp_fail_closed_gate.v1", "tool": tool_name},
-                verification_summary={"decision": "FAIL_CLOSED_REFUSED", "reasons": reasons},
+                bundle_manifest={
+                    "gate": "mcp_fail_closed_gate.v1",
+                    "tool": tool_name,
+                    "policy_sha256": self.policy_sha256,
+                    "policy_verified": self.policy_verified,
+                },
+                verification_summary={
+                    "decision": "FAIL_CLOSED_REFUSED",
+                    "reasons": reasons,
+                    "policy_sha256": self.policy_sha256,
+                    "policy_verified": self.policy_verified,
+                },
                 witness_key=self.witness_key,
             )
             self.passport_out.parent.mkdir(parents=True, exist_ok=True)
@@ -281,6 +499,8 @@ class FailClosedMCPGate:
                     "message": "FAIL_CLOSED_EXECUTION_REFUSED",
                     "data": {
                         "reasons": reasons,
+                        "policy_sha256": self.policy_sha256,
+                        "policy_verified": self.policy_verified,
                         "refusal_seq": record["seq"],
                         "receipt_hash": record["receipt_hash"],
                         "passport_file": str(self.passport_out),
@@ -315,6 +535,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger", type=Path, default=Path("/tmp/hailab_refusal_ledger.jsonl"))
     parser.add_argument("--passport-out", type=Path, default=Path("/tmp/hailab_gate_passport.json"))
     parser.add_argument("--witness-key-hex", default="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+    parser.add_argument("--policy", type=Path, default=None, help="Path to policy JSON file")
+    parser.add_argument("--policy-sig", type=Path, default=None, help="Path to policy signature JSON file")
+    parser.add_argument("--policy-public-key", type=Path, default=None, help="Path to Ed25519 public key PEM")
+    parser.add_argument(
+        "--require-policy-signature",
+        action="store_true",
+        help="Fail closed if policy or its Ed25519 signature is missing or invalid",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -327,6 +555,10 @@ def main(argv: list[str] | None = None) -> int:
         ledger_path=args.ledger,
         passport_out=args.passport_out,
         witness_key=witness_key,
+        policy_path=args.policy,
+        policy_sig_path=args.policy_sig,
+        policy_public_key_path=args.policy_public_key,
+        require_policy_signature=args.require_policy_signature,
     )
 
     for raw_line in sys.stdin:
