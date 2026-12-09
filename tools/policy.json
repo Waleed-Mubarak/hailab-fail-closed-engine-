@@ -1,1 +1,30 @@
-
+{
+  "schema_version": "hailab.fail_closed_policy.v1",
+  "policy_id": "hailab-default-agent-policy",
+  "version": "1.0.0",
+  "issued_at": "2026-12-08T00:00:00Z",
+  "allowed_tools": [
+    "check_service_status",
+    "read_repo_file"
+  ],
+  "denied_tools": [
+    "shell_exec"
+  ],
+  "path_rules": {
+    "allowed_prefixes": [
+      "README.md",
+      "docs/",
+      "tools/"
+    ],
+    "forbidden_patterns": [
+      "..",
+      "/etc/",
+      "~/",
+      ".git/config"
+    ]
+  },
+  "execution_limits": {
+    "max_calls_per_session": 100,
+    "max_read_bytes": 65536
+  }
+}
