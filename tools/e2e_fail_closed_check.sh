@@ -1,8 +1,3 @@
-cd ~/hailab-fail-closed-engine-
-git pull origin main
-ls -la tools/policy.json
-
-cat <<'EOF' > tools/e2e_fail_closed_check.sh
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -166,7 +161,3 @@ set -e
 test "$RC_BUNDLE_WRONG_KEY" -eq 2
 
 echo "ALL E2E FAIL-CLOSED CHECKS PASSED."
-EOF
-
-chmod +x tools/e2e_fail_closed_check.sh
-./tools/e2e_fail_closed_check.sh
