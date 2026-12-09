@@ -1,1 +1,172 @@
+cd ~/hailab-fail-closed-engine-
+git pull origin main
+ls -la tools/policy.json
 
+cat <<'EOF' > tools/e2e_fail_closed_check.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+export PYTHONPATH="."
+
+WORK_DIR="$(mktemp -d /tmp/hailab_e2e.XXXXXX)"
+cleanup() {
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+POLICY_SRC="$REPO_ROOT/tools/policy.json"
+POLICY_COPY="$WORK_DIR/policy.json"
+POLICY_TAMPERED="$WORK_DIR/policy_tampered.json"
+SIG_OUT="$WORK_DIR/policy.sig.json"
+
+PRIV_KEY="$WORK_DIR/policy_ed25519_priv.pem"
+PUB_KEY="$WORK_DIR/policy_ed25519_pub.pem"
+WRONG_PRIV_KEY="$WORK_DIR/wrong_ed25519_priv.pem"
+WRONG_PUB_KEY="$WORK_DIR/wrong_ed25519_pub.pem"
+
+BUNDLE_PRIV="$WORK_DIR/bundle_ed25519_priv.pem"
+BUNDLE_PUB="$WORK_DIR/bundle_ed25519_pub.pem"
+BUNDLE_WRONG_PUB="$WORK_DIR/bundle_wrong_ed25519_pub.pem"
+
+LEDGER_OK="$WORK_DIR/agent_ledger.jsonl"
+PASSPORT_OK="$WORK_DIR/agent_passport.json"
+LEDGER_CORRUPTED="$WORK_DIR/corrupted_ledger.jsonl"
+PASSPORT_CORRUPTED="$WORK_DIR/corrupted_passport.json"
+BUNDLE_TAR="$WORK_DIR/signed_bundle.tar.gz"
+WITNESS_HEX="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+echo "[1/6] Generating Ed25519 keys..."
+openssl genpkey -algorithm Ed25519 -out "$PRIV_KEY" 2>/dev/null
+openssl pkey -in "$PRIV_KEY" -pubout -out "$PUB_KEY" 2>/dev/null
+openssl genpkey -algorithm Ed25519 -out "$WRONG_PRIV_KEY" 2>/dev/null
+openssl pkey -in "$WRONG_PRIV_KEY" -pubout -out "$WRONG_PUB_KEY" 2>/dev/null
+
+openssl genpkey -algorithm Ed25519 -out "$BUNDLE_PRIV" 2>/dev/null
+openssl pkey -in "$BUNDLE_PRIV" -pubout -out "$BUNDLE_PUB" 2>/dev/null
+openssl genpkey -algorithm Ed25519 2>/dev/null | openssl pkey -pubout -out "$BUNDLE_WRONG_PUB" 2>/dev/null
+
+cp "$POLICY_SRC" "$POLICY_COPY"
+
+echo "[2/6] Signing policy and testing tamper/wrong-key rejection..."
+python3 tools/policy_signer.py sign \
+  --policy "$POLICY_COPY" \
+  --private-key "$PRIV_KEY" \
+  --sig-out "$SIG_OUT" >/dev/null
+
+python3 tools/policy_signer.py verify \
+  --policy "$POLICY_COPY" \
+  --sig "$SIG_OUT" \
+  --public-key "$PUB_KEY" >/dev/null
+
+set +e
+python3 tools/policy_signer.py verify \
+  --policy "$POLICY_COPY" \
+  --sig "$SIG_OUT" \
+  --public-key "$WRONG_PUB_KEY" >/dev/null 2>&1
+RC_WRONG_POLICY_KEY=$?
+set -e
+test "$RC_WRONG_POLICY_KEY" -eq 2
+
+python3 - "$POLICY_COPY" "$POLICY_TAMPERED" <<'PY'
+import json, sys
+data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+data["execution_limits"]["max_calls_per_session"] = 999
+open(sys.argv[2], "w", encoding="utf-8").write(json.dumps(data, indent=2) + "\n")
+PY
+
+set +e
+python3 tools/policy_signer.py verify \
+  --policy "$POLICY_TAMPERED" \
+  --sig "$SIG_OUT" \
+  --public-key "$PUB_KEY" >/dev/null 2>&1
+RC_TAMPERED_POLICY=$?
+set -e
+test "$RC_TAMPERED_POLICY" -eq 2
+
+echo "[3/6] Testing fail-closed gate startup & refused tool call..."
+PING_OUT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' | python3 tools/mcp_fail_closed_gate.py \
+  --repo-root "$REPO_ROOT" \
+  --policy "$POLICY_COPY" \
+  --policy-sig "$SIG_OUT" \
+  --policy-public-key "$PUB_KEY" \
+  --require-policy-signature \
+  --ledger "$WORK_DIR/gate_ledger.jsonl" \
+  --passport-out "$WORK_DIR/gate_passport.json" \
+  --witness-key-hex "$WITNESS_HEX")"
+echo "$PING_OUT" | grep -q '"policy_verified": true'
+
+set +e
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' | python3 tools/mcp_fail_closed_gate.py \
+  --repo-root "$REPO_ROOT" \
+  --policy "$POLICY_COPY" \
+  --policy-sig "$SIG_OUT" \
+  --policy-public-key "$WRONG_PUB_KEY" \
+  --require-policy-signature \
+  --ledger "$WORK_DIR/gate_ledger.jsonl" \
+  --passport-out "$WORK_DIR/gate_passport.json" \
+  --witness-key-hex "$WITNESS_HEX" >/dev/null 2>&1
+RC_GATE_BAD_KEY=$?
+set -e
+test "$RC_GATE_BAD_KEY" -eq 2
+
+echo "[4/6] Running live guarded agent on healthy ledger..."
+AGENT_OK_OUT="$(python3 tools/live_guarded_agent.py \
+  --repo-root "$REPO_ROOT" \
+  --mock-llm \
+  --ledger "$LEDGER_OK" \
+  --passport-out "$PASSPORT_OK")"
+echo "$AGENT_OK_OUT" | grep -q '"passport_verified": true'
+
+echo "[5/6] Testing corrupted ledger fail-closed lock..."
+cp "$LEDGER_OK" "$LEDGER_CORRUPTED"
+python3 - "$LEDGER_CORRUPTED" <<'PY'
+import json, sys
+p = sys.argv[1]
+lines = open(p, encoding="utf-8").read().splitlines()
+rec = json.loads(lines[0])
+rec["reasons"] = ["TAMPERED_REASON"]
+lines[0] = json.dumps(rec, ensure_ascii=False)
+open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+
+AGENT_CORRUPT_OUT="$(python3 tools/live_guarded_agent.py \
+  --repo-root "$REPO_ROOT" \
+  --mock-llm \
+  --ledger "$LEDGER_CORRUPTED" \
+  --passport-out "$PASSPORT_CORRUPTED")"
+echo "$AGENT_CORRUPT_OUT" | grep -q 'CORRUPTED_LEDGER_LOCKED'
+
+echo "[6/6] Exporting signed audit bundle and verifying internal + external checks..."
+python3 tools/export_audit_bundle.py \
+  --passport "$PASSPORT_OK" \
+  --ledger "$LEDGER_OK" \
+  --repo-root "$REPO_ROOT" \
+  --witness-key-hex "$WITNESS_HEX" \
+  --signing-key-pem "$BUNDLE_PRIV" \
+  --out "$BUNDLE_TAR" >/dev/null
+
+REPORT_JSON="$(tar -xOzf "$BUNDLE_TAR" verification_report.json)"
+echo "$REPORT_JSON" | grep -q '"verifier_exit_code": 0'
+
+BUNDLE_VERIFY_OK="$(python3 tools/verify_audit_bundle.py \
+  "$BUNDLE_TAR" \
+  --public-key-pem "$BUNDLE_PUB")"
+echo "$BUNDLE_VERIFY_OK" | grep -q '"valid": true'
+echo "$BUNDLE_VERIFY_OK" | grep -q '"verifier_valid": true'
+echo "$BUNDLE_VERIFY_OK" | grep -q '"signature_verified": true'
+
+set +e
+python3 tools/verify_audit_bundle.py \
+  "$BUNDLE_TAR" \
+  --public-key-pem "$BUNDLE_WRONG_PUB" >/dev/null 2>&1
+RC_BUNDLE_WRONG_KEY=$?
+set -e
+test "$RC_BUNDLE_WRONG_KEY" -eq 2
+
+echo "ALL E2E FAIL-CLOSED CHECKS PASSED."
+EOF
+
+chmod +x tools/e2e_fail_closed_check.sh
+./tools/e2e_fail_closed_check.sh
