@@ -228,6 +228,9 @@
     <div class="grid-2">
       <div class="card">
         <h3>Fail-Closed Lockdown Timeline</h3>
+        <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;">
+          Seal before scrub: snapshot sealed first, then volatile RAM zeroized and locked.
+        </div>
         <ul class="timeline" id="lockdown-timeline">
           <li id="step-1"><span>1. Forensic Black-Box Sealed (.enc)</span><strong id="t-1">PENDING</strong></li>
           <li id="step-2"><span>2. RAM Buffer Zeroized (memset 0x00)</span><strong id="t-2">PENDING</strong></li>
