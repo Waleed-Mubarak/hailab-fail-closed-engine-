@@ -142,7 +142,8 @@ class RealHardwareMemoryVault:
             res = libc.mlock(ctypes.c_void_p(self.buf_addr), ctypes.c_size_t(self.buf_len))
             if res == 0:
                 self.mlocked = True
-                kernel_status["mlock_status"] = f"LOCKED @ {hex(self.buf_addr)}"
+                with state_lock:
+                    kernel_status["mlock_status"] = f"LOCKED @ {hex(self.buf_addr)}"
                 audit_logger.log_event(
                     "RAM_PINNING",
                     f"Memory successfully locked via mlock at {hex(self.buf_addr)}",
@@ -150,7 +151,8 @@ class RealHardwareMemoryVault:
                 )
             else:
                 err = ctypes.get_errno()
-                kernel_status["mlock_status"] = f"WARN (errno={err})"
+                with state_lock:
+                    kernel_status["mlock_status"] = f"WARN (errno={err})"
                 audit_logger.log_event(
                     "RAM_PINNING_WARN",
                     f"mlock failed with errno={err}",
@@ -333,13 +335,31 @@ def _get_or_create_supervisor() -> FrozenWorkerSupervisor:
         return worker_supervisor
 
 
+def _get_policy_status_snapshot() -> dict:
+    policy_path = Path(current_dir) / "tools" / "policy.json"
+    sig_path = Path(current_dir) / "tools" / "policy.sig.json"
+    return {
+        "policy_present": policy_path.exists(),
+        "signature_artifact_present": sig_path.exists(),
+        "policy_sha256": (
+            hashlib.sha256(policy_path.read_bytes()).hexdigest()
+            if policy_path.exists()
+            else None
+        ),
+    }
+
+
 def _get_runtime_snapshot() -> dict:
     with state_lock:
+        seal_info = dict(black_box.last_seal_info) if black_box.last_seal_info else None
         return {
             "mlock_status": kernel_status["mlock_status"],
             "mlocked": vault.mlocked,
             "is_purged": vault.is_purged,
             "is_isolated": panic_handler.is_isolated,
+            "blackbox_sealed": bool(seal_info),
+            "blackbox_sealed_at": seal_info.get("timestamp") if seal_info else None,
+            "gate_state": "LOCKED_DOWN" if panic_handler.is_isolated else "ACTIVE_GUARDED",
         }
 
 
@@ -363,11 +383,18 @@ def get_status():
             panic_handler.trigger_panic()
 
     snap = _get_runtime_snapshot()
+    bb_label = (
+        f"Black-Box Sealed ({snap['blackbox_sealed_at']})"
+        if snap["blackbox_sealed"]
+        else "Black-Box Armed"
+    )
     return jsonify({
-        "memory_buffer": f"{snap['mlock_status']} | Black-Box Armed",
+        "memory_buffer": f"{snap['mlock_status']} | {bb_label}",
         "status": "LOCKED DOWN (FAIL-CLOSED)" if snap["is_isolated"] else "AES-256-GCM + Black-Box Active",
+        "gate_state": snap["gate_state"],
         "memory_hex": vault.get_hex_dump(),
         "mlocked": snap["mlocked"],
+        "blackbox_sealed": snap["blackbox_sealed"],
         "countdown": 46,
     })
 
@@ -381,14 +408,17 @@ def forensic_summary():
         seal_info = dict(black_box.last_seal_info) if black_box.last_seal_info else None
 
     return jsonify({
-        "mode": "LAB / DEMO (Flask Dev Server)",
+        "mode": "LAB / DEMO (Flask Server :8501)",
         "pid": os.getpid(),
+        "gate_state": snap["gate_state"],
         "buffer_address": buf_addr_hex,
         "mlocked": snap["mlocked"],
         "is_purged": snap["is_purged"],
         "is_isolated": snap["is_isolated"],
+        "blackbox_sealed": snap["blackbox_sealed"],
         "prctl_dumpable": prctl_stat,
         "mlock_status": snap["mlock_status"],
+        "policy": _get_policy_status_snapshot(),
         "chain": verify_audit_chain_status(),
         "blackbox": seal_info,
     })
@@ -400,6 +430,7 @@ def metrics():
     purged_val = 1 if snap["is_purged"] else 0
     isolated_val = 1 if snap["is_isolated"] else 0
     mlocked_val = 1 if snap["mlocked"] else 0
+    blackbox_sealed_val = 1 if snap["blackbox_sealed"] else 0
 
     prometheus_output = (
         "# HELP hailab_memory_purged Indicates if volatile memory has been wiped (1=Yes, 0=No)\n"
@@ -410,7 +441,10 @@ def metrics():
         f"hailab_memory_mlocked {mlocked_val}\n\n"
         "# HELP hailab_system_isolated Indicates if fail-closed lockdown is engaged (1=Yes, 0=No)\n"
         "# TYPE hailab_system_isolated gauge\n"
-        f"hailab_system_isolated {isolated_val}\n"
+        f"hailab_system_isolated {isolated_val}\n\n"
+        "# HELP hailab_blackbox_sealed Indicates if forensic black-box has been sealed (1=Yes, 0=No)\n"
+        "# TYPE hailab_blackbox_sealed gauge\n"
+        f"hailab_blackbox_sealed {blackbox_sealed_val}\n"
     )
     return Response(prometheus_output, mimetype="text/plain")
 
@@ -434,8 +468,10 @@ def stream_status():
             snap = _get_runtime_snapshot()
             data = {
                 "status": "LOCKED DOWN" if snap["is_isolated"] else "AES-256-GCM + Black-Box Active",
+                "gate_state": snap["gate_state"],
                 "memory_hex": vault.get_hex_dump(),
                 "mlocked": snap["mlocked"],
+                "blackbox_sealed": snap["blackbox_sealed"],
                 "countdown": 0,
                 "memory_buffer": snap["mlock_status"],
             }
@@ -568,6 +604,32 @@ def run_panic():
         "============================== ZERO BLAST RADIUS ====================================="
     )
     return jsonify({"status": "SUCCESS", "result": output})
+
+
+@app.route("/api/demo/reset", methods=["POST"])
+def api_demo_reset():
+    global vault, panic_handler, supervisor_last_pids
+    try:
+        new_vault = RealHardwareMemoryVault()
+        with state_lock:
+            vault = new_vault
+            panic_handler = RealPanicHandler()
+            supervisor_last_pids = {"worker_pid": None, "watchdog_pid": None}
+            buf_addr_hex = hex(vault.buf_addr)
+
+        audit_logger.log_event(
+            "DEMO_STATE_RESET",
+            f"Lab runtime vault & isolation state re-initialized @ {buf_addr_hex}",
+            severity="INFO",
+        )
+        return jsonify({
+            "ok": True,
+            "gate_state": "ACTIVE_GUARDED",
+            "buffer_address": buf_addr_hex,
+            "mlock_status": kernel_status["mlock_status"],
+        }), 200
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.route("/supervisor/start", methods=["POST"])
@@ -792,7 +854,7 @@ def api_create_forensic_passport():
             },
             verification_summary={
                 "audit_chain": verify_audit_chain_status(),
-                "blackbox_sealed": bool(black_box.last_seal_info),
+                "blackbox_sealed": snap["blackbox_sealed"],
             },
             witness_key=witness_key,
         )
