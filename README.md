@@ -92,3 +92,9 @@ An open engineering challenge to stress-test deterministic fail-closed invariant
   - Kernel-level / `ring-0` attacks (**B3**), physical / cold-boot attacks (**B4**), external/live systems, unthrottled input flooding without invariant violation, or changes/architectures outside the certified commits and scope exclusions.
 - **How to Submit:**
   - Open a GitHub Issue with the affected invariant or requirement ID, exact reproduction steps, expected vs. actual behavior, and environment/commit details. Reproducible findings within scope are credited and converted into regression tests.
+- **Run & Verify Locally:**
+  ```bash
+  git clone [https://github.com/Waleed-Mubarak/hailab-fail-closed-engine-.git](https://github.com/Waleed-Mubarak/hailab-fail-closed-engine-.git)
+  cd hailab-fail-closed-engine-
+  pip install .
+  python3 -m unittest tools.test_mcp_proxy -v
