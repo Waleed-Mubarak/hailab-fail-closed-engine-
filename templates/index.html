@@ -88,6 +88,7 @@
     .badge.ok { color: #4ade80; border-color: rgba(22,163,74,0.45); }
     .badge.warn { color: #facc15; border-color: rgba(234,179,8,0.45); }
     .badge.crit { color: #f87171; border-color: rgba(239,68,68,0.45); }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
     .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
     .card {
@@ -98,6 +99,7 @@
     .card-head h3 { margin: 0; }
     .head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .val { font-size: 15px; font-weight: 700; word-break: break-word; }
+    .sub-val { font-size: 11px; color: var(--muted); margin-top: 6px; word-break: break-all; }
     .hex-box {
       background: #05080d; border: 1px solid var(--border); border-radius: 8px;
       padding: 12px; font-size: 12px; color: #93c5fd; word-break: break-all; line-height: 1.5;
@@ -128,10 +130,14 @@
     }
     .timeline li.done { border-left-color: var(--ok); }
     .timeline li.active { border-left-color: var(--crit); }
-    .metrics-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .metrics-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .diff-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 10px; }
     .metric-box { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; text-align: center; }
     .metric-box span { display: block; font-size: 11px; color: var(--muted); }
-    .metric-box strong { font-size: 18px; margin-top: 4px; display: block; }
+    .metric-box strong { font-size: 15px; margin-top: 4px; display: block; word-break: break-word; }
+    @media (max-width: 680px) {
+      .metrics-row, .diff-row { grid-template-columns: repeat(2, 1fr); }
+    }
   </style>
 </head>
 <body>
@@ -160,7 +166,7 @@
       </div>
     </div>
 
-    <div class="grid-3">
+    <div class="grid-4">
       <div class="card">
         <h3>Memory Pinning (mlock)</h3>
         <div class="val" id="mlock-val">--</div>
@@ -173,10 +179,18 @@
         <h3>Forensic Black-Box</h3>
         <div class="val" id="blackbox-val">ARMED (.enc)</div>
       </div>
+      <div class="card">
+        <h3>Policy Artifact Status</h3>
+        <div class="val" id="policy-val">--</div>
+        <div class="sub-val" id="policy-meta">Checking tools/policy.json...</div>
+      </div>
     </div>
 
     <div class="card">
-      <h3>Volatile RAM Buffer Hex Dump</h3>
+      <div class="card-head">
+        <h3>Volatile RAM Buffer Hex Dump</h3>
+        <button type="button" class="btn-sm" onclick="copyTextFromId('hex-dump', this)">COPY HEX</button>
+      </div>
       <div class="hex-box" id="hex-dump">Loading buffer...</div>
     </div>
 
@@ -188,6 +202,7 @@
         <button class="ctrl-btn warn" onclick="runAction('/run/zeroize')">PURGE MEMORY (ZEROIZE)</button>
         <button class="ctrl-btn crit" onclick="runAction('/run/panic')">EMERGENCY PANIC (FAIL-CLOSED)</button>
         <button class="ctrl-btn" onclick="refreshAll()">REFRESH TELEMETRY</button>
+        <button type="button" class="ctrl-btn ok-btn" id="reset-demo-btn" onclick="resetDemoState()">RESET DEMO STATE</button>
       </div>
     </div>
 
@@ -227,6 +242,7 @@
           <div class="metric-box"><span>mlocked</span><strong id="m-mlocked">0</strong></div>
           <div class="metric-box"><span>purged</span><strong id="m-purged">0</strong></div>
           <div class="metric-box"><span>isolated</span><strong id="m-isolated">0</strong></div>
+          <div class="metric-box"><span>sealed</span><strong id="m-sealed">0</strong></div>
         </div>
         <div style="font-size: 11px; color: var(--muted); margin-top: 10px;" id="blackbox-meta">No black-box sealed yet in this session.</div>
       </div>
@@ -242,6 +258,7 @@
           <button type="button" class="btn-sm" onclick="loadBundlesList()">RELOAD LIST</button>
           <button type="button" class="btn-sm ok-btn" id="verify-bundle-btn" onclick="verifySelectedBundle(false)">VERIFY BUNDLE</button>
           <button type="button" class="btn-sm" onclick="verifySelectedBundle(true)">VERIFY + LOG LEDGER</button>
+          <button type="button" class="btn-sm" onclick="copyTextFromId('bundle-verify-box', this)">COPY JSON</button>
         </div>
       </div>
       <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;" id="bundle-meta">
@@ -256,7 +273,13 @@
         <div class="head-actions">
           <button type="button" class="btn-sm" onclick="refreshCompanion()">REFRESH VIEW</button>
           <button type="button" class="btn-sm ok-btn" id="regen-companion-btn" onclick="regenerateCompanion()">GENERATE FRESH SNAPSHOT</button>
+          <button type="button" class="btn-sm" onclick="copyTextFromId('companion-box', this)">COPY JSON</button>
         </div>
+      </div>
+      <div class="diff-row">
+        <div class="metric-box"><span>changed</span><strong id="diff-changed">--</strong></div>
+        <div class="metric-box"><span>audit_log_line_delta</span><strong id="diff-lines">--</strong></div>
+        <div class="metric-box"><span>blackbox_sha256_changed</span><strong id="diff-bb">--</strong></div>
       </div>
       <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;" id="companion-meta">Loading companion report...</div>
       <pre class="console" id="companion-box">Loading...</pre>
@@ -268,6 +291,7 @@
         <div class="head-actions">
           <button type="button" class="btn-sm ok-btn" id="gen-passport-btn" onclick="createForensicPassport()">GENERATE PASSPORT</button>
           <button type="button" class="btn-sm" onclick="refreshPassport()">VERIFY PASSPORT</button>
+          <button type="button" class="btn-sm" onclick="copyTextFromId('passport-box', this)">COPY JSON</button>
         </div>
       </div>
       <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;" id="passport-meta">Loading forensic passport status...</div>
@@ -276,11 +300,17 @@
 
     <div class="grid-2">
       <div class="card">
-        <h3>Command & Audit Output</h3>
+        <div class="card-head">
+          <h3>Command & Audit Output</h3>
+          <button type="button" class="btn-sm" onclick="copyTextFromId('output-box', this)">COPY</button>
+        </div>
         <pre class="console" id="output-box">Ready.</pre>
       </div>
       <div class="card">
-        <h3>Recent Tamper-Evident Audit Logs (/audit/logs)</h3>
+        <div class="card-head">
+          <h3>Recent Tamper-Evident Audit Logs (/audit/logs)</h3>
+          <button type="button" class="btn-sm" onclick="copyTextFromId('logs-box', this)">COPY LOGS</button>
+        </div>
         <pre class="console" id="logs-box">Loading logs...</pre>
       </div>
     </div>
@@ -289,6 +319,20 @@
   <script>
     let lastHexValue = "";
     let pulseCount = 0;
+
+    async function copyTextFromId(elementId, btnEl) {
+      const el = document.getElementById(elementId);
+      if (!el) return;
+      const text = el.textContent || "";
+      try {
+        await navigator.clipboard.writeText(text);
+        if (btnEl) {
+          const orig = btnEl.textContent;
+          btnEl.textContent = "COPIED";
+          setTimeout(() => { btnEl.textContent = orig; }, 1200);
+        }
+      } catch (_) {}
+    }
 
     function applySystemBadge(statusText, isIsolated, isPurged) {
       const sysBadge = document.getElementById("system-badge");
@@ -401,6 +445,7 @@
         const data = await res.json();
         box.textContent = JSON.stringify(data, null, 2);
         updateSupervisorMeta(data);
+        await refreshAll();
       } catch (e) {
         box.textContent = JSON.stringify({ ok: false, error: String(e) }, null, 2);
       } finally {
@@ -417,12 +462,12 @@
 
     function updateTimeline(data) {
       if (data.is_isolated) {
-        setTimelineStep(1, data.blackbox ? "SEALED" : "RECORDED", "done");
+        setTimelineStep(1, data.blackbox || data.blackbox_sealed ? "SEALED" : "RECORDED", "done");
         setTimelineStep(2, "ZEROIZED", "done");
         setTimelineStep(3, !data.mlocked ? "UNLOCKED" : "CHECK", "done");
         setTimelineStep(4, "LOCKED DOWN", "active");
       } else if (data.is_purged) {
-        setTimelineStep(1, "STANDBY", "");
+        setTimelineStep(1, data.blackbox_sealed ? "SEALED" : "STANDBY", data.blackbox_sealed ? "done" : "");
         setTimelineStep(2, "ZEROIZED", "done");
         setTimelineStep(3, !data.mlocked ? "UNLOCKED" : "CHECK", "done");
         setTimelineStep(4, "STANDBY", "");
@@ -438,6 +483,22 @@
       const el = document.getElementById("mlock-val");
       el.textContent = mlockedBool ? `LOCKED (${statusText})` : `UNLOCKED (${statusText})`;
       el.style.color = mlockedBool ? "#4ade80" : "#facc15";
+    }
+
+    function updateDiffSummary(diffObj) {
+      const chEl = document.getElementById("diff-changed");
+      const lnEl = document.getElementById("diff-lines");
+      const bbEl = document.getElementById("diff-bb");
+      if (!diffObj || typeof diffObj !== "object") {
+        chEl.textContent = "--";
+        lnEl.textContent = "--";
+        bbEl.textContent = "--";
+        return;
+      }
+      chEl.textContent = String(Boolean(diffObj.changed));
+      chEl.style.color = diffObj.changed ? "#facc15" : "#4ade80";
+      lnEl.textContent = diffObj.audit_log_line_delta !== undefined ? String(diffObj.audit_log_line_delta) : "--";
+      bbEl.textContent = diffObj.blackbox_sha256_changed !== undefined ? String(Boolean(diffObj.blackbox_sha256_changed)) : "--";
     }
 
     async function loadBundlesList() {
@@ -521,6 +582,7 @@
       try {
         const res = await fetch("/forensic/companion");
         const payload = await res.json();
+        updateDiffSummary(payload.diff_from_previous);
         if (!payload.available) {
           metaEl.textContent = `Unavailable: ${payload.reason || "No report found"}`;
           boxEl.textContent = JSON.stringify({
@@ -553,7 +615,7 @@
           metaEl.textContent = `Valid: ${Boolean(data.valid)} | SHA-256: ${(data.passport_sha256 || "").slice(0, 16)}...`;
           boxEl.textContent = JSON.stringify(data, null, 2);
         } else {
-          metaEl.textContent = `Passport generation failed`;
+          metaEl.textContent = "Passport generation failed";
           boxEl.textContent = JSON.stringify(data, null, 2);
         }
       } catch (e) {
@@ -583,6 +645,21 @@
       }
     }
 
+    async function resetDemoState() {
+      setControlsDisabled(true);
+      try {
+        const res = await fetch("/api/demo/reset", { method: "POST" });
+        const data = await res.json();
+        document.getElementById("output-box").textContent = JSON.stringify(data, null, 2);
+        await refreshAll();
+        await supervisorRefreshStatus();
+      } catch (e) {
+        document.getElementById("output-box").textContent = "Reset error: " + e;
+      } finally {
+        setControlsDisabled(false);
+      }
+    }
+
     async function refreshAll() {
       try {
         const [stRes, sumRes, logsRes, metRes] = await Promise.all([
@@ -602,6 +679,13 @@
         document.getElementById("mode-badge").textContent = `MODE: ${sum.mode}`;
         document.getElementById("prctl-badge").textContent = `PRCTL: ${sum.prctl_dumpable}`;
         setHexDump(st.memory_hex);
+
+        const pol = sum.policy || {};
+        const polValEl = document.getElementById("policy-val");
+        const polMetaEl = document.getElementById("policy-meta");
+        polValEl.textContent = pol.policy_present ? (pol.signature_artifact_present ? "SIGNED ARTIFACT" : "UNSIGNED / PRESENT") : "MISSING";
+        polValEl.style.color = pol.policy_present ? "#4ade80" : "#f87171";
+        polMetaEl.textContent = pol.policy_sha256 ? `SHA-256: ${pol.policy_sha256.slice(0, 16)}...` : "tools/policy.json not found";
 
         const ch = sum.chain || {};
         const chainEl = document.getElementById("chain-val");
@@ -625,6 +709,7 @@
         document.getElementById("m-mlocked").textContent = parseMetric("hailab_memory_mlocked");
         document.getElementById("m-purged").textContent = parseMetric("hailab_memory_purged");
         document.getElementById("m-isolated").textContent = parseMetric("hailab_system_isolated");
+        document.getElementById("m-sealed").textContent = parseMetric("hailab_blackbox_sealed");
 
         document.getElementById("logs-box").textContent =
           (logs.logs && logs.logs.length) ? logs.logs.join("\n") : "No audit entries yet.";
