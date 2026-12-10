@@ -171,12 +171,12 @@ class TestMcpFailClosedProxy(unittest.TestCase):
         ]
 
         stdout_buf = io.StringIO()
-        stderr_buf = io.StringIO()
         with (
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr_file,
             mock.patch.object(sys, "argv", argv),
             mock.patch.object(sys, "stdin", io.StringIO(rpc_request)),
             mock.patch.object(sys, "stdout", stdout_buf),
-            mock.patch.object(sys, "stderr", stderr_buf),
+            mock.patch.object(sys, "stderr", stderr_file),
         ):
             rc = proxy.main()
 
