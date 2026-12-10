@@ -614,6 +614,7 @@ def api_demo_reset():
         with state_lock:
             vault = new_vault
             panic_handler = RealPanicHandler()
+            black_box.last_seal_info = None
             supervisor_last_pids = {"worker_pid": None, "watchdog_pid": None}
             buf_addr_hex = hex(vault.buf_addr)
 
