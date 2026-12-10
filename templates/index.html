@@ -145,6 +145,9 @@
     <div class="header">
       <div style="flex: 1 1 520px; min-width: 260px;">
         <div class="title">HAI LAB // FAIL-CLOSED ENGINE</div>
+        <div style="font-size: 11px; color: var(--accent); margin-top: 3px;">
+          Seal before scrub: snapshot sealed first, then volatile RAM zeroized and locked.
+        </div>
         <div style="font-size: 12px; color: var(--muted); margin-top: 4px;" id="pulse-line">Initializing kernel telemetry...</div>
 
         <div class="mini-pulse" id="mini-pulse-card">
@@ -228,9 +231,6 @@
     <div class="grid-2">
       <div class="card">
         <h3>Fail-Closed Lockdown Timeline</h3>
-        <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;">
-          Seal before scrub: snapshot sealed first, then volatile RAM zeroized and locked.
-        </div>
         <ul class="timeline" id="lockdown-timeline">
           <li id="step-1"><span>1. Forensic Black-Box Sealed (.enc)</span><strong id="t-1">PENDING</strong></li>
           <li id="step-2"><span>2. RAM Buffer Zeroized (memset 0x00)</span><strong id="t-2">PENDING</strong></li>
