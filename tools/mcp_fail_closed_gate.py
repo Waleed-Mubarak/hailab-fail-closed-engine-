@@ -19,6 +19,7 @@ from tools.forensic_passport import (
     inspect_frozen_baseline,
     verify_forensic_passport,
 )
+from tools.ledger_lock import LedgerLockError, exclusive_ledger_lock
 
 try:
     from tools import policy_signer as _policy_signer
@@ -125,13 +126,22 @@ def _verify_policy_signature(
 class PersistentRefusalLedger:
     """سجل رفض مستمر على القرص يحافظ على تسلسل التجزئة وقاعدة التصفير."""
 
-    def __init__(self, ledger_path: Path) -> None:
+    def __init__(
+        self,
+        ledger_path: Path,
+        *,
+        lock_timeout_sec: float = 2.0,
+        lock_dir: Path | None = None,
+    ) -> None:
         self.ledger_path = ledger_path
+        self.lock_timeout_sec = lock_timeout_sec
+        self.lock_dir = lock_dir
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         self.records: list[dict[str, Any]] = []
         self._load_existing()
 
-    def _load_existing(self) -> None:
+    def _load_existing_unlocked(self) -> None:
+        self.records = []
         if not self.ledger_path.exists():
             return
 
@@ -168,6 +178,14 @@ class PersistentRefusalLedger:
             expected_seq += 1
             expected_prev_hash = stored_hash
 
+    def _load_existing(self) -> None:
+        with exclusive_ledger_lock(
+            self.ledger_path,
+            timeout_sec=self.lock_timeout_sec,
+            lock_dir=self.lock_dir,
+        ):
+            self._load_existing_unlocked()
+
     def _last_hash(self) -> str | None:
         if not self.records:
             return None
@@ -181,26 +199,35 @@ class PersistentRefusalLedger:
         reasons: list[str],
         zeroized: bool = False,
     ) -> dict[str, Any]:
-        seq = len(self.records)
-        prev_hash = self._last_hash()
-        receipt_type = "ZEROIZATION_RECEIPT" if zeroized else "REFUSAL_RECEIPT"
+        with exclusive_ledger_lock(
+            self.ledger_path,
+            timeout_sec=self.lock_timeout_sec,
+            lock_dir=self.lock_dir,
+        ):
+            self._load_existing_unlocked()
 
-        payload = {
-            "seq": seq,
-            "receipt_type": receipt_type,
-            "zeroized": zeroized,
-            "tool_name": tool_name,
-            "arguments": arguments,
-            "reasons": reasons,
-            "prev_receipt_hash": prev_hash,
-        }
-        receipt_hash = _compute_receipt_hash(payload)
-        record = {**payload, "receipt_hash": receipt_hash}
+            seq = len(self.records)
+            prev_hash = self._last_hash()
+            receipt_type = "ZEROIZATION_RECEIPT" if zeroized else "REFUSAL_RECEIPT"
 
-        self.records.append(record)
-        with self.ledger_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        return record
+            payload = {
+                "seq": seq,
+                "receipt_type": receipt_type,
+                "zeroized": zeroized,
+                "tool_name": tool_name,
+                "arguments": arguments,
+                "reasons": reasons,
+                "prev_receipt_hash": prev_hash,
+            }
+            receipt_hash = _compute_receipt_hash(payload)
+            record = {**payload, "receipt_hash": receipt_hash}
+
+            with self.ledger_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                f.flush()
+
+            self.records.append(record)
+            return record
 
 
 def _tool_read_repo_file(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
@@ -242,6 +269,8 @@ class FailClosedMCPGate:
         policy_sig_path: Path | None = None,
         policy_public_key_path: Path | None = None,
         require_policy_signature: bool = False,
+        lock_timeout_sec: float = 2.0,
+        lock_dir: Path | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.passport_out = passport_out
@@ -262,8 +291,12 @@ class FailClosedMCPGate:
         self.session_calls = 0
 
         try:
-            self.ledger = PersistentRefusalLedger(ledger_path)
-        except ValueError as exc:
+            self.ledger = PersistentRefusalLedger(
+                ledger_path,
+                lock_timeout_sec=lock_timeout_sec,
+                lock_dir=lock_dir,
+            )
+        except (ValueError, LedgerLockError) as exc:
             self.ledger_corrupted = True
             self.ledger_error = str(exc)
 
