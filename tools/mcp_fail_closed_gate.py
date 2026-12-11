@@ -22,6 +22,7 @@ from tools.forensic_passport import (
 )
 from tools.ledger_identity import LedgerIdentityError, MonotonicLedgerGuard
 from tools.ledger_lock import LedgerLockError, exclusive_ledger_lock
+from tools.witness_commitment import WitnessCommitmentError, WitnessCommitmentLedger
 
 try:
     from tools import policy_signer as _policy_signer
@@ -362,11 +363,19 @@ class FailClosedMCPGate:
         self.ledger_corrupted = False
         self.ledger_error: str | None = None
 
+        self.witness_ledger: WitnessCommitmentLedger | None = None
+        self.witness_error: str | None = None
+
         self.policy_obj: dict[str, Any] | None = None
         self.policy_sha256: str | None = None
         self.policy_verified = False
         self.policy_errors: list[str] = []
         self.session_calls = 0
+
+        try:
+            self.witness_ledger = WitnessCommitmentLedger(witness_key)
+        except WitnessCommitmentError as exc:
+            self.witness_error = str(exc)
 
         try:
             self.ledger = PersistentRefusalLedger(
@@ -462,6 +471,10 @@ class FailClosedMCPGate:
     def _evaluate_request(self, tool_name: str, arguments: dict[str, Any]) -> list[str]:
         reasons: list[str] = []
 
+        if self.witness_error is not None or self.witness_ledger is None:
+            reasons.append(f"WITNESS_LEDGER_UNAVAILABLE:{self.witness_error}")
+            return reasons
+
         if self.ledger_corrupted:
             reasons.append(f"CORRUPTED_LEDGER_LOCKED:{self.ledger_error}")
             return reasons
@@ -519,6 +532,104 @@ class FailClosedMCPGate:
 
         return reasons
 
+    def _refusal_response(
+        self,
+        *,
+        msg_id: Any,
+        tool_name: str,
+        arguments: dict[str, Any],
+        reasons: list[str],
+    ) -> dict[str, Any]:
+        if self.ledger_corrupted or self.ledger is None:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32001,
+                    "message": "FAIL_CLOSED_EXECUTION_REFUSED",
+                    "data": {
+                        "reasons": reasons,
+                        "policy_sha256": self.policy_sha256,
+                        "policy_verified": self.policy_verified,
+                        "ledger_locked": True,
+                        "ledger_error": self.ledger_error,
+                    },
+                },
+            }
+
+        try:
+            record = self.ledger.append_refusal(
+                tool_name=tool_name,
+                arguments=arguments,
+                reasons=reasons,
+                zeroized=False,
+            )
+        except (ValueError, LedgerLockError, LedgerIdentityError) as exc:
+            self.ledger_corrupted = True
+            self.ledger_error = str(exc)
+            lock_reasons = [*reasons, f"CORRUPTED_LEDGER_LOCKED:{self.ledger_error}"]
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32001,
+                    "message": "FAIL_CLOSED_EXECUTION_REFUSED",
+                    "data": {
+                        "reasons": lock_reasons,
+                        "policy_sha256": self.policy_sha256,
+                        "policy_verified": self.policy_verified,
+                        "ledger_locked": True,
+                        "ledger_error": self.ledger_error,
+                    },
+                },
+            }
+
+        passport_doc = build_forensic_passport(
+            repo_root=self.repo_root,
+            ephemeral_payload={"records": self.ledger.records},
+            bundle_manifest={
+                "gate": "mcp_fail_closed_gate.v1",
+                "tool": tool_name,
+                "policy_sha256": self.policy_sha256,
+                "policy_verified": self.policy_verified,
+            },
+            verification_summary={
+                "decision": "FAIL_CLOSED_REFUSED",
+                "reasons": reasons,
+                "policy_sha256": self.policy_sha256,
+                "policy_verified": self.policy_verified,
+            },
+            witness_key=self.witness_key,
+        )
+        self.passport_out.parent.mkdir(parents=True, exist_ok=True)
+        self.passport_out.write_text(
+            json.dumps(passport_doc, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        report = verify_forensic_passport(
+            passport_doc,
+            witness_key=self.witness_key,
+            live_repo_root=self.repo_root,
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {
+                "code": -32001,
+                "message": "FAIL_CLOSED_EXECUTION_REFUSED",
+                "data": {
+                    "reasons": reasons,
+                    "policy_sha256": self.policy_sha256,
+                    "policy_verified": self.policy_verified,
+                    "refusal_seq": record["seq"],
+                    "receipt_hash": record["receipt_hash"],
+                    "passport_file": str(self.passport_out),
+                    "passport_sha256": passport_doc["seal"]["passport_sha256"],
+                    "passport_verified": report.valid,
+                },
+            },
+        }
+
     def handle_rpc_message(self, msg: dict[str, Any]) -> dict[str, Any]:
         msg_id = msg.get("id")
         method = msg.get("method")
@@ -553,95 +664,12 @@ class FailClosedMCPGate:
         reasons = self._evaluate_request(tool_name, arguments)
 
         if reasons:
-            if self.ledger_corrupted or self.ledger is None:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "error": {
-                        "code": -32001,
-                        "message": "FAIL_CLOSED_EXECUTION_REFUSED",
-                        "data": {
-                            "reasons": reasons,
-                            "policy_sha256": self.policy_sha256,
-                            "policy_verified": self.policy_verified,
-                            "ledger_locked": True,
-                            "ledger_error": self.ledger_error,
-                        },
-                    },
-                }
-
-            try:
-                record = self.ledger.append_refusal(
-                    tool_name=tool_name,
-                    arguments=arguments,
-                    reasons=reasons,
-                    zeroized=False,
-                )
-            except (ValueError, LedgerLockError, LedgerIdentityError) as exc:
-                self.ledger_corrupted = True
-                self.ledger_error = str(exc)
-                lock_reasons = [*reasons, f"CORRUPTED_LEDGER_LOCKED:{self.ledger_error}"]
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "error": {
-                        "code": -32001,
-                        "message": "FAIL_CLOSED_EXECUTION_REFUSED",
-                        "data": {
-                            "reasons": lock_reasons,
-                            "policy_sha256": self.policy_sha256,
-                            "policy_verified": self.policy_verified,
-                            "ledger_locked": True,
-                            "ledger_error": self.ledger_error,
-                        },
-                    },
-                }
-
-            passport_doc = build_forensic_passport(
-                repo_root=self.repo_root,
-                ephemeral_payload={"records": self.ledger.records},
-                bundle_manifest={
-                    "gate": "mcp_fail_closed_gate.v1",
-                    "tool": tool_name,
-                    "policy_sha256": self.policy_sha256,
-                    "policy_verified": self.policy_verified,
-                },
-                verification_summary={
-                    "decision": "FAIL_CLOSED_REFUSED",
-                    "reasons": reasons,
-                    "policy_sha256": self.policy_sha256,
-                    "policy_verified": self.policy_verified,
-                },
-                witness_key=self.witness_key,
+            return self._refusal_response(
+                msg_id=msg_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                reasons=reasons,
             )
-            self.passport_out.parent.mkdir(parents=True, exist_ok=True)
-            self.passport_out.write_text(
-                json.dumps(passport_doc, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            report = verify_forensic_passport(
-                passport_doc,
-                witness_key=self.witness_key,
-                live_repo_root=self.repo_root,
-            )
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {
-                    "code": -32001,
-                    "message": "FAIL_CLOSED_EXECUTION_REFUSED",
-                    "data": {
-                        "reasons": reasons,
-                        "policy_sha256": self.policy_sha256,
-                        "policy_verified": self.policy_verified,
-                        "refusal_seq": record["seq"],
-                        "receipt_hash": record["receipt_hash"],
-                        "passport_file": str(self.passport_out),
-                        "passport_sha256": passport_doc["seal"]["passport_sha256"],
-                        "passport_verified": report.valid,
-                    },
-                },
-            }
 
         handler = TOOL_HANDLERS.get(tool_name)
         if handler is None:
@@ -651,9 +679,40 @@ class FailClosedMCPGate:
                 "error": {"code": -32602, "message": f"No handler for tool: {tool_name}"},
             }
 
+        assert self.witness_ledger is not None
+        try:
+            commitment = self.witness_ledger.issue_commitment(
+                tool_name=tool_name,
+                arguments=arguments,
+                policy_sha256=self.policy_sha256,
+                session_calls=self.session_calls,
+            )
+            self.witness_ledger.verify_and_consume(
+                commitment,
+                tool_name=tool_name,
+                arguments=arguments,
+                policy_sha256=self.policy_sha256,
+                session_calls=self.session_calls,
+            )
+        except WitnessCommitmentError as exc:
+            return self._refusal_response(
+                msg_id=msg_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                reasons=[f"WITNESS_COMMITMENT_FAILED:{exc}"],
+            )
+
         try:
             result = handler(arguments, self.repo_root)
-            return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+            enriched_result = {
+                **result,
+                "witness_commitment": {
+                    "commitment_id": commitment.commitment_id,
+                    "commitment_seq": commitment.seq,
+                    "commitment_hash": commitment.commitment_hash,
+                },
+            }
+            return {"jsonrpc": "2.0", "id": msg_id, "result": enriched_result}
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",
