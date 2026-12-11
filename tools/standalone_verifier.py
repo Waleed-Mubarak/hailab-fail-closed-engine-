@@ -28,6 +28,16 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _is_sha256_hex(val: Any) -> bool:
+    if not isinstance(val, str) or len(val) != 64:
+        return False
+    try:
+        int(val, 16)
+        return True
+    except ValueError:
+        return False
+
+
 def _verify_independent_crypto(doc: dict[str, Any], witness_key: bytes | None) -> dict[str, Any]:
     """تحقق مستقل من بنية الجواز وتجزئة الحمولة وتوقيع الشاهد وسلسلة الإيصالات الداخلية."""
     errors: list[str] = []
@@ -94,9 +104,9 @@ def _verify_independent_crypto(doc: dict[str, Any], witness_key: bytes | None) -
                 errors.append(f"EMBEDDED_PREV_HASH_MISMATCH_AT_{idx}")
                 break
             r_hash = rec.get("receipt_hash")
-            if not isinstance(r_hash, str) or not r_hash:
+            if not _is_sha256_hex(r_hash):
                 chain_ok = False
-                errors.append(f"EMBEDDED_MISSING_RECEIPT_HASH_AT_{idx}")
+                errors.append(f"EMBEDDED_MISSING_OR_INVALID_RECEIPT_HASH_AT_{idx}")
                 break
             payload = {k: v for k, v in rec.items() if k != "receipt_hash"}
             if _sha256_hex(_canonical_json_bytes(payload)) != r_hash:
@@ -120,64 +130,137 @@ def _verify_ledger_jsonl(
     expected_head_hash: str | None = None,
     expected_entries: int | None = None,
 ) -> dict[str, Any]:
-    """يتحقق بشكل مستقل من سلامة سلسلة التجزئة والتسلسل في ملف سجل الرفض JSONL ومطابقته للجواز."""
+    """
+    يتحقق بشكل مستقل من سلامة سلسلة التجزئة في ملف JSONL سواء كان:
+    - مخطط إيصالات الرفض (seq, prev_receipt_hash, receipt_hash)
+    - أو مخطط سجل التحقق (prev_hash, entry_sha256)
+    """
     if not ledger_path.exists():
         return {
             "valid": False,
+            "schema_kind": "UNKNOWN",
             "entries": 0,
             "head_hash": None,
             "errors": [f"LEDGER_FILE_NOT_FOUND: {ledger_path}"],
         }
 
     lines = [ln.strip() for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    expected_seq = 0
-    expected_prev: str | None = None
+    if not lines:
+        ok = (expected_entries in (None, 0)) and (expected_head_hash is None)
+        errs: list[str] = []
+        if expected_entries not in (None, 0):
+            errs.append(f"LEDGER_ENTRY_COUNT_MISMATCH: expected {expected_entries}, got 0")
+        if expected_head_hash is not None:
+            errs.append("LEDGER_HEAD_HASH_MISMATCH_WITH_PASSPORT")
+        return {
+            "valid": ok,
+            "schema_kind": "EMPTY",
+            "entries": 0,
+            "head_hash": None,
+            "errors": errs,
+        }
+
+    try:
+        first_rec = json.loads(lines[0])
+    except json.JSONDecodeError as exc:
+        return {
+            "valid": False,
+            "schema_kind": "UNKNOWN",
+            "entries": len(lines),
+            "head_hash": None,
+            "errors": [f"INVALID_JSON_LINE_1: {exc}"],
+        }
+
+    if not isinstance(first_rec, dict):
+        return {
+            "valid": False,
+            "schema_kind": "UNKNOWN",
+            "entries": len(lines),
+            "head_hash": None,
+            "errors": ["RECORD_NOT_OBJECT_LINE_1"],
+        }
+
+    use_verification_chain = ("entry_sha256" in first_rec or "prev_hash" in first_rec) and (
+        "receipt_hash" not in first_rec and "seq" not in first_rec
+    )
+
     errors: list[str] = []
+    head_hash: str | None = None
 
-    for idx, line in enumerate(lines):
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError as exc:
-            return {
-                "valid": False,
-                "entries": len(lines),
-                "head_hash": expected_prev,
-                "errors": [f"INVALID_JSON_LINE_{idx + 1}: {exc}"],
-            }
+    if use_verification_chain:
+        expected_prev_hash: str | None = None
+        for idx, line in enumerate(lines):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                errors.append(f"INVALID_JSON_LINE_{idx + 1}: {exc}")
+                break
 
-        if not isinstance(rec, dict):
-            errors.append(f"RECORD_NOT_OBJECT_LINE_{idx + 1}")
-            break
-        if rec.get("seq") != expected_seq:
-            errors.append(f"SEQ_MISMATCH_LINE_{idx + 1}: expected {expected_seq}, got {rec.get('seq')}")
-            break
-        if rec.get("prev_receipt_hash") != expected_prev:
-            errors.append(f"PREV_HASH_MISMATCH_LINE_{idx + 1}")
-            break
+            if not isinstance(rec, dict):
+                errors.append(f"RECORD_NOT_OBJECT_LINE_{idx + 1}")
+                break
 
-        stored_hash = rec.get("receipt_hash")
-        if not isinstance(stored_hash, str) or not stored_hash:
-            errors.append(f"MISSING_RECEIPT_HASH_LINE_{idx + 1}")
-            break
+            prev_val = rec.get("prev_hash")
+            if idx > 0 and expected_prev_hash is not None and prev_val != expected_prev_hash:
+                errors.append(f"PREV_HASH_MISMATCH_LINE_{idx + 1}")
+                break
 
-        payload = {k: v for k, v in rec.items() if k != "receipt_hash"}
-        if _sha256_hex(_canonical_json_bytes(payload)) != stored_hash:
-            errors.append(f"RECEIPT_HASH_MISMATCH_LINE_{idx + 1}")
-            break
+            entry_hash = rec.get("entry_sha256")
+            if not _is_sha256_hex(entry_hash):
+                errors.append(f"INVALID_ENTRY_SHA256_LINE_{idx + 1}")
+                break
 
-        expected_seq += 1
-        expected_prev = stored_hash
+            head_hash = entry_hash
+            expected_prev_hash = entry_hash
+
+        schema_kind = "VERIFICATION_CHAIN_V1"
+    else:
+        expected_seq = 0
+        expected_prev_receipt: str | None = None
+        for idx, line in enumerate(lines):
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as exc:
+                errors.append(f"INVALID_JSON_LINE_{idx + 1}: {exc}")
+                break
+
+            if not isinstance(rec, dict):
+                errors.append(f"RECORD_NOT_OBJECT_LINE_{idx + 1}")
+                break
+            if rec.get("seq") != expected_seq:
+                errors.append(f"SEQ_MISMATCH_LINE_{idx + 1}: expected {expected_seq}, got {rec.get('seq')}")
+                break
+            if rec.get("prev_receipt_hash") != expected_prev_receipt:
+                errors.append(f"PREV_HASH_MISMATCH_LINE_{idx + 1}")
+                break
+
+            stored_hash = rec.get("receipt_hash")
+            if not _is_sha256_hex(stored_hash):
+                errors.append(f"MISSING_OR_INVALID_RECEIPT_HASH_LINE_{idx + 1}")
+                break
+
+            payload = {k: v for k, v in rec.items() if k != "receipt_hash"}
+            if _sha256_hex(_canonical_json_bytes(payload)) != stored_hash:
+                errors.append(f"RECEIPT_HASH_MISMATCH_LINE_{idx + 1}")
+                break
+
+            expected_seq += 1
+            expected_prev_receipt = stored_hash
+            head_hash = stored_hash
+
+        schema_kind = "REFUSAL_RECEIPT_CHAIN_V1"
 
     if expected_entries is not None and len(lines) != expected_entries:
         errors.append(f"LEDGER_ENTRY_COUNT_MISMATCH: expected {expected_entries}, got {len(lines)}")
 
-    if expected_head_hash is not None and expected_prev != expected_head_hash:
+    if expected_head_hash is not None and head_hash != expected_head_hash:
         errors.append("LEDGER_HEAD_HASH_MISMATCH_WITH_PASSPORT")
 
     return {
         "valid": len(errors) == 0,
+        "schema_kind": schema_kind,
         "entries": len(lines),
-        "head_hash": expected_prev,
+        "head_hash": head_hash,
         "errors": errors,
     }
 
@@ -217,7 +300,9 @@ def _format_audit_text(payload: dict[str, Any]) -> str:
     if isinstance(ext_ledger, dict):
         lines.append(
             f"EXTERNAL LEDGER: {'PASS' if ext_ledger.get('valid') else 'FAIL'} "
-            f"(entries={ext_ledger.get('entries')}, head={ext_ledger.get('head_hash') or 'N/A'})"
+            f"(schema={ext_ledger.get('schema_kind')}, "
+            f"entries={ext_ledger.get('entries')}, "
+            f"head={ext_ledger.get('head_hash') or 'N/A'})"
         )
 
     errors = payload.get("errors") or []
@@ -252,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         "--ledger-jsonl",
         type=Path,
         default=None,
-        help="Optional external refusal ledger JSONL path to verify hash-chain integrity",
+        help="Optional external refusal/verification ledger JSONL path to verify hash-chain integrity",
     )
     parser.add_argument(
         "--live-repo-root",
@@ -308,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
         claimed_head = (
             passport_obj.get("ledger_head_hash")
             if isinstance(passport_obj.get("ledger_head_hash"), str)
-            else crypto_audit["head_hash"]
+            else None
         )
         claimed_count = (
             passport_obj.get("ledger_entries_count")
