@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -20,6 +21,7 @@ from tools.forensic_passport import (
     build_forensic_passport,
     verify_forensic_passport,
 )
+from tools.witness_commitment import WitnessCommitmentError, WitnessCommitmentLedger
 
 DEFAULT_REPORT_PATH = Path("reports/multilevel_sim_report.json")
 
@@ -157,7 +159,6 @@ def _mutate_pre_zeroization_refusal(
 def _mutate_frozen_baseline_drift(
     doc: Dict[str, Any], _key: bytes, repo: Path, salt: int = 0
 ) -> tuple[Dict[str, Any], bytes, Path | None]:
-    # شجرة معزولة لكل محاولة لمنع أي تداخل كتابة بين الخيوط المتزامنة
     isolated_root = repo / "_drift_runs" / f"salt_{salt}"
     _make_mock_repo_with_baseline_files(
         isolated_root, content=f"drifted_baseline_content_{salt}".encode("utf-8")
@@ -203,6 +204,107 @@ MUTATION_VECTORS: List[MutationSpec] = [
         mutate=_mutate_frozen_baseline_drift,
     ),
 ]
+
+
+def _run_witness_probe(witness_key: bytes, probe: str, salt: int) -> bool:
+    ledger = WitnessCommitmentLedger(witness_key)
+    args = {"service": "fail-closed-engine", "salt": salt}
+    c = ledger.issue_commitment(
+        tool_name="check_service_status",
+        arguments=args,
+        policy_sha256="pol-sim",
+        session_calls=1,
+    )
+
+    if probe == "witness_arguments_toctou":
+        try:
+            ledger.verify_and_consume(
+                c,
+                tool_name="check_service_status",
+                arguments={**args, "mutated": True},
+                policy_sha256="pol-sim",
+                session_calls=1,
+            )
+            return False
+        except WitnessCommitmentError as exc:
+            return exc.code == "FAIL_CLOSED_ARGUMENTS_DRIFT_TOCTOU"
+
+    if probe == "witness_replay":
+        ledger.verify_and_consume(
+            c,
+            tool_name="check_service_status",
+            arguments=args,
+            policy_sha256="pol-sim",
+            session_calls=1,
+        )
+        try:
+            ledger.verify_and_consume(
+                c,
+                tool_name="check_service_status",
+                arguments=args,
+                policy_sha256="pol-sim",
+                session_calls=1,
+            )
+            return False
+        except WitnessCommitmentError as exc:
+            return exc.code == "FAIL_CLOSED_COMMITMENT_REPLAY"
+
+    if probe == "witness_mac_tamper":
+        forged = dataclasses.replace(c, witness_mac="0" * 64)
+        try:
+            ledger.verify_and_consume(
+                forged,
+                tool_name="check_service_status",
+                arguments=args,
+                policy_sha256="pol-sim",
+                session_calls=1,
+            )
+            return False
+        except WitnessCommitmentError as exc:
+            return exc.code in {
+                "FAIL_CLOSED_COMMITMENT_MISMATCH",
+                "FAIL_CLOSED_WITNESS_MAC_INVALID",
+            }
+
+    return False
+
+
+def _run_witness_enforcement_checks(
+    witness_key: bytes,
+    level_configs: List[tuple[str, int, int]],
+) -> Dict[str, Any]:
+    probes = ["witness_arguments_toctou", "witness_replay", "witness_mac_tamper"]
+    total = 0
+    blocked = 0
+    by_probe: Dict[str, Dict[str, int]] = {
+        p: {"attempts": 0, "blocked_fail_closed": 0} for p in probes
+    }
+
+    for _level_name, rounds, workers in level_configs:
+        tasks = [(probe, r) for r in range(rounds) for probe in probes]
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(_run_witness_probe, witness_key, probe, salt)
+                    for probe, salt in tasks
+                ]
+                outcomes = [(tasks[i][0], futures[i].result()) for i in range(len(tasks))]
+        else:
+            outcomes = [(probe, _run_witness_probe(witness_key, probe, salt)) for probe, salt in tasks]
+
+        for probe, ok_blocked in outcomes:
+            total += 1
+            by_probe[probe]["attempts"] += 1
+            if ok_blocked:
+                blocked += 1
+                by_probe[probe]["blocked_fail_closed"] += 1
+
+    return {
+        "total_attempts": total,
+        "blocked_fail_closed": blocked,
+        "all_rejected": total > 0 and blocked == total,
+        "by_probe": by_probe,
+    }
 
 
 def _evaluate_single_attempt(
@@ -293,7 +395,6 @@ def _run_level(
         "all_rejected": total > 0 and blocked == total,
         "wall_elapsed_ms": wall_elapsed_ms,
         "avg_per_call_verify_latency_ms": avg_per_call_ms,
-        # يُبقي الاسم السابق للتوافق الخلفي مع المستهلكين الحاليين
         "avg_verify_latency_ms": avg_per_call_ms,
         "max_verify_latency_ms": max(latencies) if latencies else 0.0,
         "by_vector": by_vector,
@@ -341,6 +442,8 @@ def run_multi_level_simulation(
             for name, rounds, workers in levels_config
         ]
 
+    witness_report = _run_witness_enforcement_checks(witness_key, levels_config)
+
     total_attempts = sum(lvl["total_attempts"] for lvl in level_reports)
     total_blocked = sum(lvl["blocked_fail_closed"] for lvl in level_reports)
 
@@ -355,6 +458,7 @@ def run_multi_level_simulation(
             "blocked_fail_closed": total_blocked,
             "all_levels_fail_closed": total_attempts > 0 and total_blocked == total_attempts,
         },
+        "witness_enforcement": witness_report,
         "levels": level_reports,
     }
 
@@ -367,4 +471,3 @@ def run_multi_level_simulation(
 
 if __name__ == "__main__":
     print(json.dumps(run_multi_level_simulation(), indent=2, ensure_ascii=False))
-
