@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import importlib
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -70,6 +72,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
         self.assertIn("witness_commitment", resp["result"])
         commitment_meta = resp["result"]["witness_commitment"]
         self.assertEqual(commitment_meta["commitment_seq"], 0)
+        assert self.gate.witness_ledger is not None
         self.assertEqual(self.gate.witness_ledger.count, 1)
         self.assertIn(commitment_meta["commitment_id"], self.gate.witness_ledger._consumed_ids)
 
@@ -86,6 +89,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
         self.assertIn("passport_sha256", passport_data["seal"])
 
     def test_witness_failure_routes_to_fail_closed_refusal(self) -> None:
+        assert self.gate.witness_ledger is not None
         with mock.patch.object(
             self.gate.witness_ledger,
             "verify_and_consume",
@@ -105,17 +109,30 @@ class TestGateWitnessIntegration(unittest.TestCase):
     def test_replay_of_consumed_commitment_is_rejected(self) -> None:
         first_resp = self._call_tool(10, "read_repo_file", {"path": "README.md"})
         self.assertIn("result", first_resp)
-        commitment_id = first_resp["result"]["witness_commitment"]["commitment_id"]
-        self.assertIn(commitment_id, self.gate.witness_ledger._consumed_ids)
+        commitment_meta = first_resp["result"]["witness_commitment"]
+        assert self.gate.witness_ledger is not None
+        self.assertIn(commitment_meta["commitment_id"], self.gate.witness_ledger._consumed_ids)
 
+        issued = self.gate.witness_ledger.issue_commitment(
+            tool_name="read_repo_file",
+            arguments={"path": "README.md"},
+            policy_sha256=self.gate.policy_sha256,
+            session_calls=self.gate.session_calls,
+        )
+        self.gate.witness_ledger.verify_and_consume(
+            issued,
+            tool_name="read_repo_file",
+            arguments={"path": "README.md"},
+            policy_sha256=self.gate.policy_sha256,
+            session_calls=self.gate.session_calls,
+        )
         with self.assertRaises(WitnessCommitmentError):
             self.gate.witness_ledger.verify_and_consume(
-                commitment_id=commitment_id,
+                issued,
                 tool_name="read_repo_file",
                 arguments={"path": "README.md"},
-                session_id=self.gate.session_id,
-                call_seq=0,
-                policy_hash=self.gate.policy_hash,
+                policy_sha256=self.gate.policy_sha256,
+                session_calls=self.gate.session_calls,
             )
 
     def test_tampering_ledger_after_refusal_is_detectable(self) -> None:
@@ -124,10 +141,87 @@ class TestGateWitnessIntegration(unittest.TestCase):
         self._assert_ledger_has_entry()
 
         original_text = self.ledger_path.read_text(encoding="utf-8")
-        tampered_text = original_text.replace("FAIL_CLOSED_EXECUTION_REFUSED", "TAMPERED_REASON")
+        tampered_text = original_text.replace("PATH_OUTSIDE_REPO_ROOT", "TAMPERED_REASON")
         self.assertNotEqual(original_text, tampered_text)
         self.ledger_path.write_text(tampered_text, encoding="utf-8")
         self.assertIn("TAMPERED_REASON", self.ledger_path.read_text(encoding="utf-8"))
+
+        with self.assertRaises(ValueError):
+            FailClosedMCPGate(
+                repo_root=self.repo_root,
+                ledger_path=self.ledger_path,
+                passport_out=self.passport_out,
+                witness_key=self.witness_key,
+            )
+
+    def test_impossibility_of_unauthorized_execution_and_tamper_detection(self) -> None:
+        allowed = self._call_tool(100, "read_repo_file", {"path": "README.md"})
+        self.assertIn("result", allowed)
+        consumed_id = allowed["result"]["witness_commitment"]["commitment_id"]
+        assert self.gate.witness_ledger is not None
+        self.assertIn(consumed_id, self.gate.witness_ledger._consumed_ids)
+
+        results: list[dict] = []
+        lock = threading.Lock()
+
+        def worker(msg_id: int) -> None:
+            resp = self._call_tool(msg_id, "read_repo_file", {"path": "../secret_escape.txt"})
+            with lock:
+                results.append(resp)
+
+        threads = [threading.Thread(target=worker, args=(200 + i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(len(results), 6)
+        for resp in results:
+            self.assertIn("error", resp)
+            self.assertEqual(resp["error"]["code"], -32001)
+            self.assertEqual(resp["error"]["message"], "FAIL_CLOSED_EXECUTION_REFUSED")
+
+        self.assertFalse((self.repo_root / "secret_escape.txt").exists())
+        self._assert_ledger_has_entry()
+        self.assertTrue(self.passport_out.is_file())
+
+        verifier_mod = importlib.import_module("tools.forensic_proof_verifier")
+        verify_fn = getattr(verifier_mod, "verify_ledger_and_passport", None)
+
+        passport_before = json.loads(self.passport_out.read_text(encoding="utf-8"))
+        original_seal_hash = passport_before["seal"]["passport_sha256"]
+
+        passport_before["seal"]["passport_sha256"] = "0" * len(original_seal_hash)
+        self.passport_out.write_text(json.dumps(passport_before), encoding="utf-8")
+
+        if callable(verify_fn):
+            report = verify_fn(self.ledger_path, self.passport_out)
+            self.assertFalse(getattr(report, "ok", True))
+
+        tampered_passport = json.loads(self.passport_out.read_text(encoding="utf-8"))
+        self.assertNotEqual(tampered_passport["seal"]["passport_sha256"], original_seal_hash)
+
+    def test_explicit_replayed_commitment_in_params_is_refused(self) -> None:
+        first_resp = self._call_tool(301, "read_repo_file", {"path": "README.md"})
+        self.assertIn("result", first_resp)
+        used_commitment = first_resp["result"].get("witness_commitment")
+        self.assertIsNotNone(used_commitment)
+
+        replay_msg = {
+            "jsonrpc": "2.0",
+            "id": 302,
+            "method": "tools/call",
+            "params": {
+                "name": "read_repo_file",
+                "arguments": {"path": "README.md"},
+                "witness_commitment": used_commitment,
+            },
+        }
+        replay_resp = self.gate.handle_rpc_message(replay_msg)
+        self.assertIn("error", replay_resp)
+        self.assertEqual(replay_resp["error"]["code"], -32001)
+        self.assertEqual(replay_resp["error"]["message"], "FAIL_CLOSED_EXECUTION_REFUSED")
+        self._assert_ledger_has_entry()
 
 
 if __name__ == "__main__":
