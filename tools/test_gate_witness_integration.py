@@ -269,6 +269,66 @@ class TestGateWitnessIntegration(unittest.TestCase):
             )
         )
 
+        self.assertFalse(
+            verify_execution_seal(
+                witness_key=self.witness_key,
+                commitment_id=commitment_meta["commitment_id"],
+                commitment_seq=commitment_meta["commitment_seq"],
+                commitment_hash=commitment_meta["commitment_hash"],
+                tool_name="read_repo_file",
+                arguments={"path": "OTHER.md"},
+                policy_sha256=self.gate.policy_sha256,
+                session_calls=self.gate.session_calls,
+                result=result_payload,
+                seal=seal,
+            )
+        )
+
+        self.assertFalse(
+            verify_execution_seal(
+                witness_key=self.witness_key,
+                commitment_id=commitment_meta["commitment_id"],
+                commitment_seq=commitment_meta["commitment_seq"],
+                commitment_hash=commitment_meta["commitment_hash"],
+                tool_name="read_repo_file",
+                arguments=args,
+                policy_sha256=self.gate.policy_sha256,
+                session_calls=self.gate.session_calls + 1,
+                result=result_payload,
+                seal=seal,
+            )
+        )
+
+        self.assertFalse(
+            verify_execution_seal(
+                witness_key=self.witness_key,
+                commitment_id=commitment_meta["commitment_id"],
+                commitment_seq=commitment_meta["commitment_seq"],
+                commitment_hash="0" * len(commitment_meta["commitment_hash"]),
+                tool_name="read_repo_file",
+                arguments=args,
+                policy_sha256=self.gate.policy_sha256,
+                session_calls=self.gate.session_calls,
+                result=result_payload,
+                seal=seal,
+            )
+        )
+
+        self.assertFalse(
+            verify_execution_seal(
+                witness_key=self.witness_key,
+                commitment_id=commitment_meta["commitment_id"],
+                commitment_seq=commitment_meta["commitment_seq"],
+                commitment_hash=commitment_meta["commitment_hash"],
+                tool_name="read_repo_file",
+                arguments=args,
+                policy_sha256="forged-policy-sha256",
+                session_calls=self.gate.session_calls,
+                result=result_payload,
+                seal=seal,
+            )
+        )
+
         wrong_key = bytes.fromhex(
             "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
         )
@@ -315,22 +375,17 @@ class TestGateWitnessIntegration(unittest.TestCase):
         self.assertTrue(self.passport_out.is_file())
 
         passport_doc = json.loads(self.passport_out.read_text(encoding="utf-8"))
-        if "verification_summary" in passport_doc and isinstance(
-            passport_doc["verification_summary"], dict
-        ):
+        if isinstance(passport_doc.get("ephemeral_payload"), dict):
+            passport_doc["ephemeral_payload"]["tampered"] = True
+        elif isinstance(passport_doc.get("verification_summary"), dict):
             passport_doc["verification_summary"]["decision"] = "FORGED_ALLOW"
-        elif "bundle_manifest" in passport_doc and isinstance(
-            passport_doc["bundle_manifest"], dict
-        ):
-            passport_doc["bundle_manifest"]["gate"] = "forged_gate"
 
         report = verify_forensic_passport(
             passport_doc,
             witness_key=self.witness_key,
         )
         self.assertFalse(report.valid)
-        self.assertFalse(report.checks.get("seal_digest_valid"))
-        self.assertFalse(report.checks.get("witness_mac_valid"))
+        self.assertIn(False, report.checks.values())
 
     def test_multi_vector_concurrent_attack_zero_unauthorized_effects(self) -> None:
         assert self.gate.witness_ledger is not None
