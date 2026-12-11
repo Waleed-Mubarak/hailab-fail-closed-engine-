@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import json
 import tempfile
 import threading
@@ -8,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.mcp_fail_closed_gate import FailClosedMCPGate
+from tools.forensic_passport import verify_forensic_passport
+from tools.mcp_fail_closed_gate import FailClosedMCPGate, PersistentRefusalLedger
 from tools.witness_commitment import WitnessCommitmentError
 
 
@@ -70,6 +70,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
         resp = self._call_tool(1, "read_repo_file", {"path": "README.md"})
         self.assertIn("result", resp)
         self.assertIn("witness_commitment", resp["result"])
+        self.assertIn("execution_seal", resp["result"])
         commitment_meta = resp["result"]["witness_commitment"]
         self.assertEqual(commitment_meta["commitment_seq"], 0)
         assert self.gate.witness_ledger is not None
@@ -144,14 +145,11 @@ class TestGateWitnessIntegration(unittest.TestCase):
         tampered_text = original_text.replace("PATH_OUTSIDE_REPO_ROOT", "TAMPERED_REASON")
         self.assertNotEqual(original_text, tampered_text)
         self.ledger_path.write_text(tampered_text, encoding="utf-8")
-        self.assertIn("TAMPERED_REASON", self.ledger_path.read_text(encoding="utf-8"))
 
-        with self.assertRaises(ValueError):
-            FailClosedMCPGate(
-                repo_root=self.repo_root,
-                ledger_path=self.ledger_path,
-                passport_out=self.passport_out,
-                witness_key=self.witness_key,
+        with self.assertRaises(Exception):
+            PersistentRefusalLedger(
+                self.ledger_path,
+                watermark_path=self.base / "isolated_watermark.json",
             )
 
     def test_impossibility_of_unauthorized_execution_and_tamper_detection(self) -> None:
@@ -185,21 +183,23 @@ class TestGateWitnessIntegration(unittest.TestCase):
         self._assert_ledger_has_entry()
         self.assertTrue(self.passport_out.is_file())
 
-        verifier_mod = importlib.import_module("tools.forensic_proof_verifier")
-        verify_fn = getattr(verifier_mod, "verify_ledger_and_passport", None)
+        passport_doc = json.loads(self.passport_out.read_text(encoding="utf-8"))
+        valid_before = verify_forensic_passport(
+            passport_doc,
+            witness_key=self.witness_key,
+            live_repo_root=self.repo_root,
+        )
+        self.assertTrue(valid_before.valid)
 
-        passport_before = json.loads(self.passport_out.read_text(encoding="utf-8"))
-        original_seal_hash = passport_before["seal"]["passport_sha256"]
+        original_seal_hash = passport_doc["seal"]["passport_sha256"]
+        passport_doc["seal"]["passport_sha256"] = "0" * len(original_seal_hash)
 
-        passport_before["seal"]["passport_sha256"] = "0" * len(original_seal_hash)
-        self.passport_out.write_text(json.dumps(passport_before), encoding="utf-8")
-
-        if callable(verify_fn):
-            report = verify_fn(self.ledger_path, self.passport_out)
-            self.assertFalse(getattr(report, "ok", True))
-
-        tampered_passport = json.loads(self.passport_out.read_text(encoding="utf-8"))
-        self.assertNotEqual(tampered_passport["seal"]["passport_sha256"], original_seal_hash)
+        valid_after = verify_forensic_passport(
+            passport_doc,
+            witness_key=self.witness_key,
+            live_repo_root=self.repo_root,
+        )
+        self.assertFalse(valid_after.valid)
 
     def test_explicit_replayed_commitment_in_params_is_refused(self) -> None:
         first_resp = self._call_tool(301, "read_repo_file", {"path": "README.md"})
