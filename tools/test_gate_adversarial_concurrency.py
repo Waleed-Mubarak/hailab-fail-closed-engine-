@@ -109,6 +109,7 @@ class TestGateAdversarialConcurrency(unittest.TestCase):
         report = verify_forensic_passport(
             passport_doc,
             witness_key=self.witness_key,
+            require_frozen_baseline=False,
             live_repo_root=None,
         )
         self.assertTrue(
