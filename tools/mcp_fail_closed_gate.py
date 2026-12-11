@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import sys
@@ -52,6 +53,40 @@ def _sha256_text(text: str) -> str:
 
 def _compute_receipt_hash(payload: dict[str, Any]) -> str:
     return _sha256_text(_canonical_json(payload))
+
+
+def _compute_execution_seal(
+    *,
+    witness_key: bytes,
+    commitment_id: str,
+    commitment_seq: int,
+    commitment_hash: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    policy_sha256: str | None,
+    session_calls: int,
+    result: dict[str, Any],
+) -> dict[str, str]:
+    args_sha256 = _sha256_text(_canonical_json(arguments))
+    result_sha256 = _sha256_text(_canonical_json(result))
+    canonical_binding = _canonical_json(
+        {
+            "commitment_id": commitment_id,
+            "commitment_seq": commitment_seq,
+            "commitment_hash": commitment_hash,
+            "tool_name": tool_name,
+            "args_sha256": args_sha256,
+            "policy_sha256": policy_sha256,
+            "session_calls": session_calls,
+            "result_sha256": result_sha256,
+        }
+    ).encode("utf-8")
+    execution_hmac = hmac.new(witness_key, canonical_binding, hashlib.sha256).hexdigest()
+    return {
+        "args_sha256": args_sha256,
+        "result_sha256": result_sha256,
+        "execution_hmac_sha256": execution_hmac,
+    }
 
 
 def _compute_policy_sha256(policy_obj: dict[str, Any]) -> str:
@@ -660,6 +695,15 @@ class FailClosedMCPGate:
         if not isinstance(arguments, dict):
             arguments = {"raw_arguments": arguments}
 
+        if "witness_commitment" in params:
+            self.session_calls += 1
+            return self._refusal_response(
+                msg_id=msg_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                reasons=["FORBIDDEN_EXTERNAL_WITNESS_COMMITMENT_IN_PARAMS"],
+            )
+
         self.session_calls += 1
         reasons = self._evaluate_request(tool_name, arguments)
 
@@ -704,6 +748,17 @@ class FailClosedMCPGate:
 
         try:
             result = handler(arguments, self.repo_root)
+            execution_seal = _compute_execution_seal(
+                witness_key=self.witness_key,
+                commitment_id=commitment.commitment_id,
+                commitment_seq=commitment.seq,
+                commitment_hash=commitment.commitment_hash,
+                tool_name=tool_name,
+                arguments=arguments,
+                policy_sha256=self.policy_sha256,
+                session_calls=self.session_calls,
+                result=result,
+            )
             enriched_result = {
                 **result,
                 "witness_commitment": {
@@ -711,6 +766,7 @@ class FailClosedMCPGate:
                     "commitment_seq": commitment.seq,
                     "commitment_hash": commitment.commitment_hash,
                 },
+                "execution_seal": execution_seal,
             }
             return {"jsonrpc": "2.0", "id": msg_id, "result": enriched_result}
         except Exception as exc:
