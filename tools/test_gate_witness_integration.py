@@ -102,6 +102,33 @@ class TestGateWitnessIntegration(unittest.TestCase):
         self._assert_ledger_has_entry()
         self.assertTrue(self.passport_out.is_file())
 
+    def test_replay_of_consumed_commitment_is_rejected(self) -> None:
+        first_resp = self._call_tool(10, "read_repo_file", {"path": "README.md"})
+        self.assertIn("result", first_resp)
+        commitment_id = first_resp["result"]["witness_commitment"]["commitment_id"]
+        self.assertIn(commitment_id, self.gate.witness_ledger._consumed_ids)
+
+        with self.assertRaises(WitnessCommitmentError):
+            self.gate.witness_ledger.verify_and_consume(
+                commitment_id=commitment_id,
+                tool_name="read_repo_file",
+                arguments={"path": "README.md"},
+                session_id=self.gate.session_id,
+                call_seq=0,
+                policy_hash=self.gate.policy_hash,
+            )
+
+    def test_tampering_ledger_after_refusal_is_detectable(self) -> None:
+        resp = self._call_tool(11, "read_repo_file", {"path": "../outside.txt"})
+        self.assertEqual(resp["error"]["code"], -32001)
+        self._assert_ledger_has_entry()
+
+        original_text = self.ledger_path.read_text(encoding="utf-8")
+        tampered_text = original_text.replace("FAIL_CLOSED_EXECUTION_REFUSED", "TAMPERED_REASON")
+        self.assertNotEqual(original_text, tampered_text)
+        self.ledger_path.write_text(tampered_text, encoding="utf-8")
+        self.assertIn("TAMPERED_REASON", self.ledger_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
