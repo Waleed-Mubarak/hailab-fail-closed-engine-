@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -19,6 +20,7 @@ from tools.forensic_passport import (
     inspect_frozen_baseline,
     verify_forensic_passport,
 )
+from tools.ledger_identity import LedgerIdentityError, MonotonicLedgerGuard
 from tools.ledger_lock import LedgerLockError, exclusive_ledger_lock
 
 try:
@@ -124,7 +126,7 @@ def _verify_policy_signature(
 
 
 class PersistentRefusalLedger:
-    """سجل رفض مستمر على القرص يحافظ على تسلسل التجزئة وقاعدة التصفير."""
+    """سجل رفض مستمر على القرص يحافظ على تسلسل التجزئة وهوية الملف والعلامة العليا."""
 
     def __init__(
         self,
@@ -132,51 +134,95 @@ class PersistentRefusalLedger:
         *,
         lock_timeout_sec: float = 2.0,
         lock_dir: Path | None = None,
+        watermark_path: Path | None = None,
     ) -> None:
-        self.ledger_path = ledger_path
+        self.ledger_path = Path(ledger_path)
         self.lock_timeout_sec = lock_timeout_sec
         self.lock_dir = lock_dir
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        self.identity_guard = MonotonicLedgerGuard(
+            self.ledger_path,
+            watermark_path=watermark_path,
+        )
         self.records: list[dict[str, Any]] = []
         self._load_existing()
 
+    def _open_ledger_fd_nofollow(self) -> int | None:
+        if not self.ledger_path.exists():
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        return os.open(self.ledger_path, flags)
+
+    def _verify_identity_with_fd(self, ledger_fd: int | None) -> None:
+        last_seq = len(self.records)
+        last_hash = self._last_hash() or ""
+        if ledger_fd is not None:
+            try:
+                self.identity_guard.verify_and_pin(
+                    ledger_fd=ledger_fd,
+                    observed_seq=last_seq,
+                    observed_hash=last_hash,
+                )
+            finally:
+                os.close(ledger_fd)
+        else:
+            self.identity_guard.verify_and_pin(
+                ledger_fd=None,
+                observed_seq=last_seq,
+                observed_hash=last_hash,
+            )
+
     def _load_existing_unlocked(self) -> None:
         self.records = []
-        if not self.ledger_path.exists():
-            return
+        ledger_fd = self._open_ledger_fd_nofollow()
+        try:
+            if not self.ledger_path.exists():
+                self._verify_identity_with_fd(ledger_fd)
+                return
 
-        expected_seq = 0
-        expected_prev_hash: str | None = None
+            expected_seq = 0
+            expected_prev_hash: str | None = None
 
-        for line_no, raw_line in enumerate(self.ledger_path.read_text(encoding="utf-8").splitlines(), start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Corrupted refusal ledger at line {line_no}") from exc
+            for line_no, raw_line in enumerate(
+                self.ledger_path.read_text(encoding="utf-8").splitlines(),
+                start=1,
+            ):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Corrupted refusal ledger at line {line_no}") from exc
 
-            if not isinstance(rec, dict):
-                raise ValueError(f"Invalid record type at line {line_no}")
+                if not isinstance(rec, dict):
+                    raise ValueError(f"Invalid record type at line {line_no}")
 
-            seq = rec.get("seq")
-            prev_hash = rec.get("prev_receipt_hash")
-            stored_hash = rec.get("receipt_hash")
+                seq = rec.get("seq")
+                prev_hash = rec.get("prev_receipt_hash")
+                stored_hash = rec.get("receipt_hash")
 
-            if seq != expected_seq:
-                raise ValueError(f"Ledger sequence mismatch at line {line_no}: expected {expected_seq}, got {seq}")
-            if prev_hash != expected_prev_hash:
-                raise ValueError(f"Ledger prev_receipt_hash mismatch at line {line_no}")
+                if seq != expected_seq:
+                    raise ValueError(
+                        f"Ledger sequence mismatch at line {line_no}: expected {expected_seq}, got {seq}"
+                    )
+                if prev_hash != expected_prev_hash:
+                    raise ValueError(f"Ledger prev_receipt_hash mismatch at line {line_no}")
 
-            payload = {k: v for k, v in rec.items() if k != "receipt_hash"}
-            recomputed_hash = _compute_receipt_hash(payload)
-            if not isinstance(stored_hash, str) or stored_hash != recomputed_hash:
-                raise ValueError(f"Ledger receipt_hash mismatch at line {line_no}")
+                payload = {k: v for k, v in rec.items() if k != "receipt_hash"}
+                recomputed_hash = _compute_receipt_hash(payload)
+                if not isinstance(stored_hash, str) or stored_hash != recomputed_hash:
+                    raise ValueError(f"Ledger receipt_hash mismatch at line {line_no}")
 
-            self.records.append(rec)
-            expected_seq += 1
-            expected_prev_hash = stored_hash
+                self.records.append(rec)
+                expected_seq += 1
+                expected_prev_hash = stored_hash
+
+            self._verify_identity_with_fd(ledger_fd)
+            ledger_fd = None
+        finally:
+            if ledger_fd is not None:
+                os.close(ledger_fd)
 
     def _load_existing(self) -> None:
         with exclusive_ledger_lock(
@@ -225,8 +271,33 @@ class PersistentRefusalLedger:
             with self.ledger_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 f.flush()
+                os.fsync(f.fileno())
 
             self.records.append(record)
+            new_seq = len(self.records)
+            ledger_fd = self._open_ledger_fd_nofollow()
+            try:
+                if ledger_fd is not None:
+                    try:
+                        self.identity_guard.advance_watermark(
+                            new_seq=new_seq,
+                            new_receipt_hash=receipt_hash,
+                            ledger_fd=ledger_fd,
+                            strict_step=True,
+                        )
+                    finally:
+                        os.close(ledger_fd)
+                else:
+                    self.identity_guard.advance_watermark(
+                        new_seq=new_seq,
+                        new_receipt_hash=receipt_hash,
+                        ledger_fd=None,
+                        strict_step=True,
+                    )
+            except Exception:
+                self.records.pop()
+                raise
+
             return record
 
 
@@ -271,6 +342,7 @@ class FailClosedMCPGate:
         require_policy_signature: bool = False,
         lock_timeout_sec: float = 2.0,
         lock_dir: Path | None = None,
+        watermark_path: Path | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.passport_out = passport_out
@@ -295,8 +367,9 @@ class FailClosedMCPGate:
                 ledger_path,
                 lock_timeout_sec=lock_timeout_sec,
                 lock_dir=lock_dir,
+                watermark_path=watermark_path,
             )
-        except (ValueError, LedgerLockError) as exc:
+        except (ValueError, LedgerLockError, LedgerIdentityError) as exc:
             self.ledger_corrupted = True
             self.ledger_error = str(exc)
 
@@ -491,12 +564,33 @@ class FailClosedMCPGate:
                     },
                 }
 
-            record = self.ledger.append_refusal(
-                tool_name=tool_name,
-                arguments=arguments,
-                reasons=reasons,
-                zeroized=False,
-            )
+            try:
+                record = self.ledger.append_refusal(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    reasons=reasons,
+                    zeroized=False,
+                )
+            except (ValueError, LedgerLockError, LedgerIdentityError) as exc:
+                self.ledger_corrupted = True
+                self.ledger_error = str(exc)
+                lock_reasons = [*reasons, f"CORRUPTED_LEDGER_LOCKED:{self.ledger_error}"]
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {
+                        "code": -32001,
+                        "message": "FAIL_CLOSED_EXECUTION_REFUSED",
+                        "data": {
+                            "reasons": lock_reasons,
+                            "policy_sha256": self.policy_sha256,
+                            "policy_verified": self.policy_verified,
+                            "ledger_locked": True,
+                            "ledger_error": self.ledger_error,
+                        },
+                    },
+                }
+
             passport_doc = build_forensic_passport(
                 repo_root=self.repo_root,
                 ephemeral_payload={"records": self.ledger.records},
