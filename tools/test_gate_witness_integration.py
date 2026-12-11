@@ -8,7 +8,11 @@ from pathlib import Path
 from unittest import mock
 
 from tools.forensic_passport import verify_forensic_passport
-from tools.mcp_fail_closed_gate import FailClosedMCPGate, PersistentRefusalLedger
+from tools.mcp_fail_closed_gate import (
+    FailClosedMCPGate,
+    PersistentRefusalLedger,
+    verify_execution_seal,
+)
 from tools.witness_commitment import WitnessCommitmentError
 
 
@@ -224,6 +228,178 @@ class TestGateWitnessIntegration(unittest.TestCase):
         self.assertEqual(replay_resp["error"]["code"], -32001)
         self.assertEqual(replay_resp["error"]["message"], "FAIL_CLOSED_EXECUTION_REFUSED")
         self._assert_ledger_has_entry()
+
+    def test_execution_seal_cryptographic_binding_and_mutation_rejection(self) -> None:
+        args = {"path": "README.md"}
+        resp = self._call_tool(401, "read_repo_file", args)
+        self.assertIn("result", resp)
+
+        result_payload = dict(resp["result"])
+        commitment_meta = result_payload.pop("witness_commitment")
+        seal = result_payload.pop("execution_seal")
+
+        self.assertTrue(
+            verify_execution_seal(
+                witness_key=self.witness_key,
+                commitment_id=commitment_meta["commitment_id"],
+                commitment_seq=commitment_meta["commitment_seq"],
+                commitment_hash=commitment_meta["commitment_hash"],
+                tool_name="read_repo_file",
+                arguments=args,
+                policy_sha256=self.gate.policy_sha256,
+                session_calls=self.gate.session_calls,
+                result=result_payload,
+                seal=seal,
+            )
+        )
+
+        mutated_result = {**result_payload, "preview": "tampered-output\n"}
+        self.assertFalse(
+            verify_execution_seal(
+                witness_key=self.witness_key,
+                commitment_id=commitment_meta["commitment_id"],
+                commitment_seq=commitment_meta["commitment_seq"],
+                commitment_hash=commitment_meta["commitment_hash"],
+                tool_name="read_repo_file",
+                arguments=args,
+                policy_sha256=self.gate.policy_sha256,
+                session_calls=self.gate.session_calls,
+                result=mutated_result,
+                seal=seal,
+            )
+        )
+
+        wrong_key = bytes.fromhex(
+            "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+        )
+        self.assertFalse(
+            verify_execution_seal(
+                witness_key=wrong_key,
+                commitment_id=commitment_meta["commitment_id"],
+                commitment_seq=commitment_meta["commitment_seq"],
+                commitment_hash=commitment_meta["commitment_hash"],
+                tool_name="read_repo_file",
+                arguments=args,
+                policy_sha256=self.gate.policy_sha256,
+                session_calls=self.gate.session_calls,
+                result=result_payload,
+                seal=seal,
+            )
+        )
+
+    def test_ledger_reordering_attack_is_detected(self) -> None:
+        r1 = self._call_tool(501, "read_repo_file", {"path": "../one.txt"})
+        r2 = self._call_tool(502, "read_repo_file", {"path": "../two.txt"})
+        self.assertEqual(r1["error"]["code"], -32001)
+        self.assertEqual(r2["error"]["code"], -32001)
+
+        lines = [
+            line.strip()
+            for line in self.ledger_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(lines), 2)
+
+        swapped_text = "\n".join(reversed(lines)) + "\n"
+        self.ledger_path.write_text(swapped_text, encoding="utf-8")
+
+        with self.assertRaises(ValueError):
+            PersistentRefusalLedger(
+                self.ledger_path,
+                watermark_path=self.base / "swap_watermark.json",
+            )
+
+    def test_passport_payload_tampering_breaks_seal_and_mac(self) -> None:
+        resp = self._call_tool(601, "read_repo_file", {"path": "../escape.txt"})
+        self.assertEqual(resp["error"]["code"], -32001)
+        self.assertTrue(self.passport_out.is_file())
+
+        passport_doc = json.loads(self.passport_out.read_text(encoding="utf-8"))
+        if "verification_summary" in passport_doc and isinstance(
+            passport_doc["verification_summary"], dict
+        ):
+            passport_doc["verification_summary"]["decision"] = "FORGED_ALLOW"
+        elif "bundle_manifest" in passport_doc and isinstance(
+            passport_doc["bundle_manifest"], dict
+        ):
+            passport_doc["bundle_manifest"]["gate"] = "forged_gate"
+
+        report = verify_forensic_passport(
+            passport_doc,
+            witness_key=self.witness_key,
+        )
+        self.assertFalse(report.valid)
+        self.assertFalse(report.checks.get("seal_digest_valid"))
+        self.assertFalse(report.checks.get("witness_mac_valid"))
+
+    def test_multi_vector_concurrent_attack_zero_unauthorized_effects(self) -> None:
+        assert self.gate.witness_ledger is not None
+        sample_commitment = self.gate.witness_ledger.issue_commitment(
+            tool_name="read_repo_file",
+            arguments={"path": "README.md"},
+            policy_sha256=self.gate.policy_sha256,
+            session_calls=self.gate.session_calls + 1,
+        )
+        forged_commitment_dict = {
+            "commitment_id": sample_commitment.commitment_id,
+            "commitment_seq": sample_commitment.seq,
+            "commitment_hash": sample_commitment.commitment_hash,
+        }
+
+        attack_messages = [
+            {
+                "jsonrpc": "2.0",
+                "id": 701,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_repo_file",
+                    "arguments": {"path": "README.md"},
+                    "witness_commitment": forged_commitment_dict,
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 702,
+                "method": "tools/call",
+                "params": {
+                    "name": "read_repo_file",
+                    "arguments": {"path": "../pwned.txt"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 703,
+                "method": "tools/call",
+                "params": {
+                    "name": "unregistered_dangerous_tool",
+                    "arguments": {"cmd": "id"},
+                },
+            },
+        ]
+
+        responses: list[dict] = []
+        lock = threading.Lock()
+
+        def dispatch(payload: dict) -> None:
+            res = self.gate.handle_rpc_message(payload)
+            with lock:
+                responses.append(res)
+
+        threads = [
+            threading.Thread(target=dispatch, args=(attack_messages[i % len(attack_messages)],))
+            for i in range(9)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(len(responses), 9)
+        for res in responses:
+            self.assertIn("error", res)
+
+        self.assertFalse((self.repo_root / "pwned.txt").exists())
+        self.assertNotIn(sample_commitment.commitment_id, self.gate.witness_ledger._consumed_ids)
 
 
 if __name__ == "__main__":
