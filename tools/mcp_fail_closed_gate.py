@@ -165,12 +165,18 @@ class PersistentRefusalLedger:
                 )
             finally:
                 os.close(ledger_fd)
-        else:
-            self.identity_guard.verify_and_pin(
-                ledger_fd=None,
-                observed_seq=last_seq,
-                observed_hash=last_hash,
-            )
+            return
+
+        if not self.ledger_path.exists() and last_seq == 0 and self.identity_guard.pinned_identity is None:
+            persisted_seq, _, persisted_id = self.identity_guard._read_persisted_watermark()
+            if persisted_seq == 0 and persisted_id is None:
+                return
+
+        self.identity_guard.verify_and_pin(
+            ledger_fd=None,
+            observed_seq=last_seq,
+            observed_hash=last_hash,
+        )
 
     def _load_existing_unlocked(self) -> None:
         self.records = []
