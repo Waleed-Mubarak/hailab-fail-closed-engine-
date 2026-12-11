@@ -187,7 +187,6 @@ class TestGateWitnessIntegration(unittest.TestCase):
         valid_before = verify_forensic_passport(
             passport_doc,
             witness_key=self.witness_key,
-            live_repo_root=self.repo_root,
         )
         self.assertTrue(valid_before.valid)
 
@@ -197,7 +196,6 @@ class TestGateWitnessIntegration(unittest.TestCase):
         valid_after = verify_forensic_passport(
             passport_doc,
             witness_key=self.witness_key,
-            live_repo_root=self.repo_root,
         )
         self.assertFalse(valid_after.valid)
 
