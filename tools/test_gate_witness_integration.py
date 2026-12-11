@@ -184,20 +184,24 @@ class TestGateWitnessIntegration(unittest.TestCase):
         self.assertTrue(self.passport_out.is_file())
 
         passport_doc = json.loads(self.passport_out.read_text(encoding="utf-8"))
-        valid_before = verify_forensic_passport(
+        report_before = verify_forensic_passport(
             passport_doc,
             witness_key=self.witness_key,
         )
-        self.assertTrue(valid_before.valid)
+        self.assertTrue(report_before.checks.get("schema_valid"))
+        self.assertTrue(report_before.checks.get("seal_digest_valid"))
+        self.assertTrue(report_before.checks.get("witness_mac_valid"))
+        self.assertTrue(report_before.checks.get("refusal_chain_valid"))
 
         original_seal_hash = passport_doc["seal"]["passport_sha256"]
         passport_doc["seal"]["passport_sha256"] = "0" * len(original_seal_hash)
 
-        valid_after = verify_forensic_passport(
+        report_after = verify_forensic_passport(
             passport_doc,
             witness_key=self.witness_key,
         )
-        self.assertFalse(valid_after.valid)
+        self.assertFalse(report_after.valid)
+        self.assertFalse(report_after.checks.get("seal_digest_valid"))
 
     def test_explicit_replayed_commitment_in_params_is_refused(self) -> None:
         first_resp = self._call_tool(301, "read_repo_file", {"path": "README.md"})
