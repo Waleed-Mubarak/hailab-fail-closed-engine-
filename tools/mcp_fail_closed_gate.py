@@ -55,6 +55,31 @@ def _compute_receipt_hash(payload: dict[str, Any]) -> str:
     return _sha256_text(_canonical_json(payload))
 
 
+def _build_binding_payload(
+    *,
+    commitment_id: str,
+    commitment_seq: int,
+    commitment_hash: str,
+    tool_name: str,
+    args_sha256: str,
+    policy_sha256: str | None,
+    session_calls: int,
+    result_sha256: str,
+) -> bytes:
+    return _canonical_json(
+        {
+            "commitment_id": commitment_id,
+            "commitment_seq": commitment_seq,
+            "commitment_hash": commitment_hash,
+            "tool_name": tool_name,
+            "args_sha256": args_sha256,
+            "policy_sha256": policy_sha256,
+            "session_calls": session_calls,
+            "result_sha256": result_sha256,
+        }
+    ).encode("utf-8")
+
+
 def _compute_execution_seal(
     *,
     witness_key: bytes,
@@ -69,24 +94,69 @@ def _compute_execution_seal(
 ) -> dict[str, str]:
     args_sha256 = _sha256_text(_canonical_json(arguments))
     result_sha256 = _sha256_text(_canonical_json(result))
-    canonical_binding = _canonical_json(
-        {
-            "commitment_id": commitment_id,
-            "commitment_seq": commitment_seq,
-            "commitment_hash": commitment_hash,
-            "tool_name": tool_name,
-            "args_sha256": args_sha256,
-            "policy_sha256": policy_sha256,
-            "session_calls": session_calls,
-            "result_sha256": result_sha256,
-        }
-    ).encode("utf-8")
+    canonical_binding = _build_binding_payload(
+        commitment_id=commitment_id,
+        commitment_seq=commitment_seq,
+        commitment_hash=commitment_hash,
+        tool_name=tool_name,
+        args_sha256=args_sha256,
+        policy_sha256=policy_sha256,
+        session_calls=session_calls,
+        result_sha256=result_sha256,
+    )
     execution_hmac = hmac.new(witness_key, canonical_binding, hashlib.sha256).hexdigest()
     return {
         "args_sha256": args_sha256,
         "result_sha256": result_sha256,
         "execution_hmac_sha256": execution_hmac,
     }
+
+
+def verify_execution_seal(
+    *,
+    witness_key: bytes,
+    commitment_id: str,
+    commitment_seq: int,
+    commitment_hash: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+    policy_sha256: str | None,
+    session_calls: int,
+    result: dict[str, Any],
+    seal: dict[str, Any],
+) -> bool:
+    if not isinstance(seal, dict):
+        return False
+    provided_hmac = seal.get("execution_hmac_sha256")
+    provided_args_hash = seal.get("args_sha256")
+    provided_result_hash = seal.get("result_sha256")
+    if not (
+        isinstance(provided_hmac, str)
+        and isinstance(provided_args_hash, str)
+        and isinstance(provided_result_hash, str)
+    ):
+        return False
+
+    expected_args_hash = _sha256_text(_canonical_json(arguments))
+    expected_result_hash = _sha256_text(_canonical_json(result))
+    if not (
+        hmac.compare_digest(provided_args_hash, expected_args_hash)
+        and hmac.compare_digest(provided_result_hash, expected_result_hash)
+    ):
+        return False
+
+    canonical_binding = _build_binding_payload(
+        commitment_id=commitment_id,
+        commitment_seq=commitment_seq,
+        commitment_hash=commitment_hash,
+        tool_name=tool_name,
+        args_sha256=expected_args_hash,
+        policy_sha256=policy_sha256,
+        session_calls=session_calls,
+        result_sha256=expected_result_hash,
+    )
+    expected_hmac = hmac.new(witness_key, canonical_binding, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(provided_hmac, expected_hmac)
 
 
 def _compute_policy_sha256(policy_obj: dict[str, Any]) -> str:
