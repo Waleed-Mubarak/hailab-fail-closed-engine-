@@ -183,7 +183,8 @@ class TestLedgerIdentity(unittest.TestCase):
             ledger_path.write_text('{"seq":1}\n', encoding="utf-8")
 
             guard = MonotonicLedgerGuard(ledger_path)
-            guard.verify_and_pin(observed_seq=1, observed_hash=_fake_hash(1))
+            guard.advance_watermark(new_seq=1, new_receipt_hash=_fake_hash(1), strict_step=True)
+            self.assertTrue(guard.watermark_path.exists())
 
             # Replace persisted watermark file with a symlink before advancing
             guard.watermark_path.unlink()
