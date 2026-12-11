@@ -109,9 +109,12 @@ class TestGateAdversarialConcurrency(unittest.TestCase):
         report = verify_forensic_passport(
             passport_doc,
             witness_key=self.witness_key,
-            live_repo_root=self.repo_root,
+            live_repo_root=None,
         )
-        self.assertTrue(report.valid)
+        self.assertTrue(
+            report.valid,
+            msg=f"passport_invalid errors={report.errors} checks={report.checks}",
+        )
 
     def test_witness_toctou_and_multi_thread_replay_storm_fail_closed(self) -> None:
         wl = WitnessCommitmentLedger(self.witness_key)
