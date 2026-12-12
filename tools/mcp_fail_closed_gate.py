@@ -191,6 +191,19 @@ def verify_execution_seal(
     return hmac.compare_digest(provided_hmac, expected_hmac)
 
 
+def _append_execution_seal_record(
+    execution_ledger_path: Path,
+    record: dict[str, Any],
+) -> None:
+    path = Path(execution_ledger_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_ledger_lock(path):
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+
 def _compute_policy_sha256(policy_obj: dict[str, Any]) -> str:
     if _policy_signer is not None:
         for fn_name in ("compute_policy_sha256", "policy_sha256"):
@@ -480,6 +493,7 @@ class FailClosedMCPGate:
         ledger_path: Path,
         passport_out: Path,
         witness_key: bytes,
+        execution_ledger_path: Path | None = None,
         policy_path: Path | None = None,
         policy_sig_path: Path | None = None,
         policy_public_key_path: Path | None = None,
@@ -491,6 +505,9 @@ class FailClosedMCPGate:
         self.repo_root = repo_root.resolve()
         self.passport_out = passport_out
         self.witness_key = witness_key
+        self.execution_ledger_path = (
+            Path(execution_ledger_path) if execution_ledger_path is not None else None
+        )
         self.policy_path = policy_path
         self.policy_sig_path = policy_sig_path
         self.policy_public_key_path = policy_public_key_path
@@ -827,7 +844,7 @@ class FailClosedMCPGate:
                 session_calls=self.session_calls,
                 result=result,
             )
-            return {
+            enriched = {
                 **result,
                 "witness_commitment": {
                     "commitment_id": commitment.commitment_id,
@@ -836,6 +853,22 @@ class FailClosedMCPGate:
                 },
                 "execution_seal": execution_seal,
             }
+            if self.execution_ledger_path is not None:
+                _append_execution_seal_record(
+                    self.execution_ledger_path,
+                    {
+                        "commitment_id": commitment.commitment_id,
+                        "commitment_seq": commitment.seq,
+                        "commitment_hash": commitment.commitment_hash,
+                        "tool_name": tool_name,
+                        "arguments": working_args,
+                        "policy_sha256": self.policy_sha256,
+                        "session_calls": self.session_calls,
+                        "result": result,
+                        "execution_seal": execution_seal,
+                    },
+                )
+            return enriched
         except Exception:
             _zeroize_mutable_dict(working_args)
             raise
@@ -939,6 +972,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--ledger", type=Path, default=Path("/tmp/hailab_refusal_ledger.jsonl"))
     parser.add_argument("--passport-out", type=Path, default=Path("/tmp/hailab_gate_passport.json"))
+    parser.add_argument(
+        "--execution-ledger",
+        type=Path,
+        default=None,
+        help="Optional JSONL path to append bound execution seals on allowed tool calls",
+    )
     parser.add_argument("--witness-key-hex", default="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
     parser.add_argument("--policy", type=Path, default=None, help="Path to policy JSON file")
     parser.add_argument("--policy-sig", type=Path, default=None, help="Path to policy signature JSON file")
@@ -960,6 +999,7 @@ def main(argv: list[str] | None = None) -> int:
         ledger_path=args.ledger,
         passport_out=args.passport_out,
         witness_key=witness_key,
+        execution_ledger_path=args.execution_ledger,
         policy_path=args.policy,
         policy_sig_path=args.policy_sig,
         policy_public_key_path=args.policy_public_key,
