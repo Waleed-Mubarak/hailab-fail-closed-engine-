@@ -98,7 +98,7 @@ An open engineering challenge to stress-test deterministic fail-closed invariant
   cd hailab-fail-closed-engine-
   pip install .
   python3 -m unittest tools.test_mcp_proxy -v
-
+```
 ## Forensic Verification & Assurance
 
 * **Threat Model & Boundaries:** See [`docs/FORENSIC_THREAT_MODEL.md`](docs/FORENSIC_THREAT_MODEL.md) for what the gate, hash-chained refusal ledger, forensic passport, execution seals, and standalone verifier prove or detect—and what lies outside a single-process local reference prototype.
