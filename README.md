@@ -98,3 +98,9 @@ An open engineering challenge to stress-test deterministic fail-closed invariant
   cd hailab-fail-closed-engine-
   pip install .
   python3 -m unittest tools.test_mcp_proxy -v
+
+## Forensic Verification & Assurance
+
+* **Threat Model & Boundaries:** See [`docs/FORENSIC_THREAT_MODEL.md`](docs/FORENSIC_THREAT_MODEL.md) for what the gate, hash-chained refusal ledger, forensic passport, execution seals, and standalone verifier prove or detect—and what lies outside a single-process local reference prototype.
+* **End-to-End Workflow:** See [`docs/FORENSIC_WORKFLOW.md`](docs/FORENSIC_WORKFLOW.md) for reproducing a fail-closed refusal, running `tools.standalone_verifier`, verifying tamper detection, and executing structural/concurrency checks.
+* **Bound Execution Seals:** Use `--execution-ledger` in `mcp_fail_closed_gate.py` to record bound execution receipts (`execution_seal` + witness commitment metadata) and `--execution-seals-jsonl` in `tools.standalone_verifier` to audit arguments, results, and `HMAC-SHA256` integrity independently.
