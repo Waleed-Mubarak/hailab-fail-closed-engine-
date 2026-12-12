@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,6 +42,37 @@ DEFAULT_ALLOWED_TOOLS: dict[str, dict[str, Any]] = {
         "forbidden_substrings": [";", "&&", "|", "`", "$("],
     },
 }
+
+
+class UnboundExecutionError(PermissionError):
+    """يُرفع عند محاولة تنفيذ أداة خارج التزام شاهد ذري صالح ومستهلك مرة واحدة."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _zeroize_mutable_dict(target: dict[str, Any] | None) -> None:
+    """تصفير فوري للمفاتيح والقيم المؤقتة في القاموس عند الرفض أو الفشل."""
+    if not isinstance(target, dict):
+        return
+    for key in list(target.keys()):
+        val = target.get(key)
+        if isinstance(val, str):
+            target[key] = "\x00" * min(len(val), 64)
+        elif isinstance(val, (bytes, bytearray)):
+            target[key] = b"\x00" * min(len(val), 64)
+        elif isinstance(val, dict):
+            _zeroize_mutable_dict(val)
+        elif isinstance(val, list):
+            for idx in range(len(val)):
+                if isinstance(val[idx], dict):
+                    _zeroize_mutable_dict(val[idx])
+                else:
+                    val[idx] = None
+        target[key] = None
+    target.clear()
 
 
 def _canonical_json(obj: Any) -> str:
@@ -477,6 +509,9 @@ class FailClosedMCPGate:
         self.policy_errors: list[str] = []
         self.session_calls = 0
 
+        self._guard_lock = threading.RLock()
+        self._consumed_commitment_ids: set[str] = set()
+
         try:
             self.witness_ledger = WitnessCommitmentLedger(witness_key)
         except WitnessCommitmentError as exc:
@@ -735,6 +770,76 @@ class FailClosedMCPGate:
             },
         }
 
+    def _execute_bound_tool(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        commitment: Any,
+    ) -> dict[str, Any]:
+        """ينفّذ الأداة فقط إذا كان الالتزام صادراً عن witness_ledger ولم يُستهلك من قبل."""
+        if self.witness_ledger is None:
+            raise UnboundExecutionError(
+                "FAIL_CLOSED_WITNESS_UNAVAILABLE",
+                "Witness commitment ledger is unavailable",
+            )
+        if commitment is None or not getattr(commitment, "commitment_id", None):
+            raise UnboundExecutionError(
+                "FAIL_CLOSED_MISSING_COMMITMENT",
+                "Direct tool execution without a valid witness commitment is forbidden",
+            )
+
+        handler = TOOL_HANDLERS.get(tool_name)
+        if handler is None:
+            raise UnboundExecutionError(
+                "FAIL_CLOSED_UNKNOWN_TOOL",
+                f"No handler registered for tool: {tool_name}",
+            )
+
+        working_args: dict[str, Any] = json.loads(_canonical_json(arguments))
+        try:
+            with self._guard_lock:
+                cid = str(commitment.commitment_id)
+                if cid in self._consumed_commitment_ids:
+                    raise UnboundExecutionError(
+                        "FAIL_CLOSED_COMMITMENT_ALREADY_CONSUMED",
+                        f"Commitment {cid} has already been consumed",
+                    )
+
+                self.witness_ledger.verify_and_consume(
+                    commitment,
+                    tool_name=tool_name,
+                    arguments=working_args,
+                    policy_sha256=self.policy_sha256,
+                    session_calls=self.session_calls,
+                )
+                self._consumed_commitment_ids.add(cid)
+
+            result = handler(working_args, self.repo_root)
+            execution_seal = _compute_execution_seal(
+                witness_key=self.witness_key,
+                commitment_id=commitment.commitment_id,
+                commitment_seq=commitment.seq,
+                commitment_hash=commitment.commitment_hash,
+                tool_name=tool_name,
+                arguments=working_args,
+                policy_sha256=self.policy_sha256,
+                session_calls=self.session_calls,
+                result=result,
+            )
+            return {
+                **result,
+                "witness_commitment": {
+                    "commitment_id": commitment.commitment_id,
+                    "commitment_seq": commitment.seq,
+                    "commitment_hash": commitment.commitment_hash,
+                },
+                "execution_seal": execution_seal,
+            }
+        except Exception:
+            _zeroize_mutable_dict(working_args)
+            raise
+
     def handle_rpc_message(self, msg: dict[str, Any]) -> dict[str, Any]:
         msg_id = msg.get("id")
         method = msg.get("method")
@@ -801,13 +906,12 @@ class FailClosedMCPGate:
                 policy_sha256=self.policy_sha256,
                 session_calls=self.session_calls,
             )
-            self.witness_ledger.verify_and_consume(
-                commitment,
+            enriched_result = self._execute_bound_tool(
                 tool_name=tool_name,
                 arguments=arguments,
-                policy_sha256=self.policy_sha256,
-                session_calls=self.session_calls,
+                commitment=commitment,
             )
+            return {"jsonrpc": "2.0", "id": msg_id, "result": enriched_result}
         except WitnessCommitmentError as exc:
             return self._refusal_response(
                 msg_id=msg_id,
@@ -815,30 +919,13 @@ class FailClosedMCPGate:
                 arguments=arguments,
                 reasons=[f"WITNESS_COMMITMENT_FAILED:{exc}"],
             )
-
-        try:
-            result = handler(arguments, self.repo_root)
-            execution_seal = _compute_execution_seal(
-                witness_key=self.witness_key,
-                commitment_id=commitment.commitment_id,
-                commitment_seq=commitment.seq,
-                commitment_hash=commitment.commitment_hash,
+        except UnboundExecutionError as exc:
+            return self._refusal_response(
+                msg_id=msg_id,
                 tool_name=tool_name,
                 arguments=arguments,
-                policy_sha256=self.policy_sha256,
-                session_calls=self.session_calls,
-                result=result,
+                reasons=[f"{exc.code}:{exc.message}"],
             )
-            enriched_result = {
-                **result,
-                "witness_commitment": {
-                    "commitment_id": commitment.commitment_id,
-                    "commitment_seq": commitment.seq,
-                    "commitment_hash": commitment.commitment_hash,
-                },
-                "execution_seal": execution_seal,
-            }
-            return {"jsonrpc": "2.0", "id": msg_id, "result": enriched_result}
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",
