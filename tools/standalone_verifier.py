@@ -2,8 +2,9 @@
 """
 Standalone Auditor CLI for hailab.forensic_passport.v1 artifacts.
 Performs independent cryptographic, structural, hash-chain, optional external
-ledger cross-checking, and optional live frozen-baseline verification, with
-configurable JSON/text output to stdout and/or file.
+ledger cross-checking, optional execution-seal verification, and optional
+live frozen-baseline verification, with configurable JSON/text output to stdout
+and/or file.
 """
 
 from __future__ import annotations
@@ -265,6 +266,115 @@ def _verify_ledger_jsonl(
     }
 
 
+def _verify_execution_seals_jsonl(
+    seals_path: Path,
+    witness_key: bytes | None,
+    *,
+    allow_partial_audit: bool = False,
+) -> dict[str, Any]:
+    """يتحقق من أختام التنفيذ المربوطة في ملف JSONL ويكشف أي تلاعب في المعاملات أو النتيجة أو التوقيع."""
+    if not seals_path.exists():
+        return {
+            "valid": False,
+            "entries": 0,
+            "verified_mac_entries": 0,
+            "errors": [f"EXECUTION_SEALS_FILE_NOT_FOUND: {seals_path}"],
+        }
+
+    lines = [ln.strip() for ln in seals_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    errors: list[str] = []
+    verified_mac_entries = 0
+
+    for idx, line in enumerate(lines, start=1):
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            errors.append(f"INVALID_SEAL_JSON_LINE_{idx}: {exc}")
+            continue
+
+        if not isinstance(rec, dict):
+            errors.append(f"SEAL_RECORD_NOT_OBJECT_LINE_{idx}")
+            continue
+
+        seal = rec.get("execution_seal")
+        if not isinstance(seal, dict):
+            errors.append(f"MISSING_EXECUTION_SEAL_LINE_{idx}")
+            continue
+
+        args_obj = rec.get("arguments")
+        result_obj = rec.get("result")
+        args_hash = seal.get("args_sha256")
+        result_hash = seal.get("result_sha256")
+        seal_hmac = seal.get("execution_hmac_sha256")
+
+        if not (_is_sha256_hex(args_hash) and _is_sha256_hex(result_hash)):
+            errors.append(f"INVALID_SEAL_DIGESTS_LINE_{idx}")
+            continue
+
+        if isinstance(args_obj, dict):
+            expected_args_hash = _sha256_hex(_canonical_json_bytes(args_obj))
+            if not hmac.compare_digest(str(args_hash), expected_args_hash):
+                errors.append(f"EXECUTION_SEAL_ARGS_MISMATCH_LINE_{idx}")
+                continue
+
+        if isinstance(result_obj, dict):
+            expected_result_hash = _sha256_hex(_canonical_json_bytes(result_obj))
+            if not hmac.compare_digest(str(result_hash), expected_result_hash):
+                errors.append(f"EXECUTION_SEAL_RESULT_MISMATCH_LINE_{idx}")
+                continue
+
+        if witness_key is None:
+            if not allow_partial_audit:
+                errors.append(f"MISSING_WITNESS_KEY_FOR_SEAL_LINE_{idx}")
+            continue
+
+        commitment_id = rec.get("commitment_id")
+        commitment_seq = rec.get("commitment_seq")
+        commitment_hash = rec.get("commitment_hash")
+        tool_name = rec.get("tool_name")
+        policy_sha256 = rec.get("policy_sha256")
+        session_calls = rec.get("session_calls")
+
+        if not (
+            isinstance(commitment_id, str)
+            and isinstance(commitment_seq, int)
+            and not isinstance(commitment_seq, bool)
+            and isinstance(commitment_hash, str)
+            and isinstance(tool_name, str)
+            and isinstance(session_calls, int)
+            and not isinstance(session_calls, bool)
+            and isinstance(seal_hmac, str)
+        ):
+            errors.append(f"INCOMPLETE_SEAL_BINDING_FIELDS_LINE_{idx}")
+            continue
+
+        binding_bytes = _canonical_json_bytes(
+            {
+                "commitment_id": commitment_id,
+                "commitment_seq": commitment_seq,
+                "commitment_hash": commitment_hash,
+                "tool_name": tool_name,
+                "args_sha256": args_hash,
+                "policy_sha256": policy_sha256,
+                "session_calls": session_calls,
+                "result_sha256": result_hash,
+            }
+        )
+        expected_hmac = hmac.new(witness_key, binding_bytes, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(seal_hmac, expected_hmac):
+            errors.append(f"EXECUTION_SEAL_HMAC_MISMATCH_LINE_{idx}")
+            continue
+
+        verified_mac_entries += 1
+
+    return {
+        "valid": len(errors) == 0,
+        "entries": len(lines),
+        "verified_mac_entries": verified_mac_entries,
+        "errors": errors,
+    }
+
+
 def _resolve_witness_key(
     hex_arg: str | None,
     env_var: str | None,
@@ -305,6 +415,14 @@ def _format_audit_text(payload: dict[str, Any]) -> str:
             f"head={ext_ledger.get('head_hash') or 'N/A'})"
         )
 
+    exec_seals = payload.get("execution_seals_verification")
+    if isinstance(exec_seals, dict):
+        lines.append(
+            f"EXECUTION SEALS: {'PASS' if exec_seals.get('valid') else 'FAIL'} "
+            f"(entries={exec_seals.get('entries')}, "
+            f"verified_mac={exec_seals.get('verified_mac_entries')})"
+        )
+
     errors = payload.get("errors") or []
     if errors:
         lines.append("ERRORS:")
@@ -338,6 +456,12 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Optional external refusal/verification ledger JSONL path to verify hash-chain integrity",
+    )
+    parser.add_argument(
+        "--execution-seals-jsonl",
+        type=Path,
+        default=None,
+        help="Optional JSONL path containing bound execution seals to verify",
     )
     parser.add_argument(
         "--live-repo-root",
@@ -409,6 +533,14 @@ def main(argv: list[str] | None = None) -> int:
                 expected_entries=claimed_count,
             )
 
+        seals_result: dict[str, Any] | None = None
+        if args.execution_seals_jsonl is not None:
+            seals_result = _verify_execution_seals_jsonl(
+                args.execution_seals_jsonl,
+                wkey,
+                allow_partial_audit=args.allow_partial_audit,
+            )
+
         engine_report = verify_forensic_passport(
             doc,
             witness_key=wkey,
@@ -434,13 +566,15 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         ledger_ok = True if ledger_result is None else bool(ledger_result.get("valid"))
-        overall_valid = passport_ok and ledger_ok
+        seals_ok = True if seals_result is None else bool(seals_result.get("valid"))
+        overall_valid = passport_ok and ledger_ok and seals_ok
 
         combined_errors = list(
             dict.fromkeys(
                 list(engine_report.errors)
                 + list(crypto_audit["errors"])
                 + (list(ledger_result.get("errors", [])) if ledger_result else [])
+                + (list(seals_result.get("errors", [])) if seals_result else [])
             )
         )
 
@@ -456,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if ledger_result is not None:
             out_payload["external_ledger_verification"] = ledger_result
+        if seals_result is not None:
+            out_payload["execution_seals_verification"] = seals_result
 
         rendered = _render_output(out_payload, args.output_format)
         if args.output_file is not None:
