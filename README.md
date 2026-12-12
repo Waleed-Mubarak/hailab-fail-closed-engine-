@@ -89,7 +89,7 @@ An open engineering challenge to stress-test deterministic fail-closed invariant
   - Deterministic pre-execution refusal (`-32001`), path/target enforcement, and fail-closed ledger lock (`CORRUPTED_LEDGER_LOCKED`) on tampering or write failures.
   - Certified behavior within **Scope A** (`src/engine.py`, commit `191928d`) and **Scope B** (`src/scope_b/engine.py` on `x86_64` Linux, commit `59a98bc`), respecting partial **B1** coverage prior to zeroization.
 - **Out of Scope:**
-  - Kernel-level / `ring-0` attacks (**B3**), physical / cold-boot attacks (**B4**), external/live systems, unthrottled input flooding without invariant violation, or changes/architectures outside the certified commits and scope exclusions.
+  - Kernel-level / `ring-0` attacks (**B3**),physical / cold-boot attacks (**B4**), external/live systems, unthrottled input flooding without invariant violation, or changes/architectures outside the certified commits and scope exclusions.
 - **How to Submit:**
   - Open a GitHub Issue with the affected invariant or requirement ID, exact reproduction steps, expected vs. actual behavior, and environment/commit details. Reproducible findings within scope are credited and converted into regression tests.
 - **Run & Verify Locally:**
