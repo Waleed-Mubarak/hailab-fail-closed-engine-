@@ -2,9 +2,9 @@
 """
 Standalone Auditor CLI for hailab.forensic_passport.v1 artifacts.
 Performs independent cryptographic, structural, hash-chain, optional external
-ledger cross-checking, optional execution-seal verification, and optional
-live frozen-baseline verification, with configurable JSON/text output to stdout
-and/or file.
+ledger cross-checking, optional execution-seal & seal-chain verification, and
+optional live frozen-baseline verification, with configurable JSON/text output
+to stdout and/or file.
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from tools.forensic_passport import verify_forensic_passport
+
+GENESIS_SEAL_HASH = "GENESIS"
 
 
 def _canonical_json_bytes(obj: Any) -> bytes:
@@ -37,6 +39,24 @@ def _is_sha256_hex(val: Any) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _compute_chained_seal_hash(rec: dict[str, Any], prev_seal_hash: str, seal_seq: int) -> str:
+    seal = rec.get("execution_seal") or {}
+    payload = {
+        "prev_seal_hash": prev_seal_hash,
+        "seal_seq": seal_seq,
+        "commitment_id": rec.get("commitment_id"),
+        "commitment_seq": rec.get("commitment_seq"),
+        "commitment_hash": rec.get("commitment_hash"),
+        "tool_name": rec.get("tool_name"),
+        "policy_sha256": rec.get("policy_sha256"),
+        "session_calls": rec.get("session_calls"),
+        "args_sha256": seal.get("args_sha256"),
+        "result_sha256": seal.get("result_sha256"),
+        "execution_hmac_sha256": seal.get("execution_hmac_sha256"),
+    }
+    return _sha256_hex(_canonical_json_bytes(payload))
 
 
 def _verify_independent_crypto(doc: dict[str, Any], witness_key: bytes | None) -> dict[str, Any]:
@@ -272,33 +292,44 @@ def _verify_execution_seals_jsonl(
     *,
     allow_partial_audit: bool = False,
 ) -> dict[str, Any]:
-    """يتحقق من أختام التنفيذ المربوطة في ملف JSONL ويكشف أي تلاعب في المعاملات أو النتيجة أو التوقيع."""
+    """يتحقق من أختام التنفيذ المربوطة وسلسلة الأختام في ملف JSONL ويكشف أي تلاعب أو حذف أو إعادة ترتيب."""
     if not seals_path.exists():
         return {
             "valid": False,
             "entries": 0,
             "verified_mac_entries": 0,
+            "seal_chain_valid": False,
+            "seal_chain_entries": 0,
+            "seal_chain_head_hash": None,
             "errors": [f"EXECUTION_SEALS_FILE_NOT_FOUND: {seals_path}"],
         }
 
     lines = [ln.strip() for ln in seals_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     errors: list[str] = []
+    chain_errors: list[str] = []
     verified_mac_entries = 0
 
-    for idx, line in enumerate(lines, start=1):
+    expected_prev_seal_hash = GENESIS_SEAL_HASH
+    chained_entries = 0
+    chain_head_hash: str | None = None
+
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
         try:
             rec = json.loads(line)
         except json.JSONDecodeError as exc:
-            errors.append(f"INVALID_SEAL_JSON_LINE_{idx}: {exc}")
+            errors.append(f"INVALID_SEAL_JSON_LINE_{line_no}: {exc}")
+            chain_errors.append(f"EXECUTION_SEAL_JSON_CORRUPT_LINE_{line_no}")
             continue
 
         if not isinstance(rec, dict):
-            errors.append(f"SEAL_RECORD_NOT_OBJECT_LINE_{idx}")
+            errors.append(f"SEAL_RECORD_NOT_OBJECT_LINE_{line_no}")
+            chain_errors.append(f"EXECUTION_SEAL_NOT_OBJECT_LINE_{line_no}")
             continue
 
         seal = rec.get("execution_seal")
         if not isinstance(seal, dict):
-            errors.append(f"MISSING_EXECUTION_SEAL_LINE_{idx}")
+            errors.append(f"MISSING_EXECUTION_SEAL_LINE_{line_no}")
             continue
 
         args_obj = rec.get("arguments")
@@ -308,69 +339,103 @@ def _verify_execution_seals_jsonl(
         seal_hmac = seal.get("execution_hmac_sha256")
 
         if not (_is_sha256_hex(args_hash) and _is_sha256_hex(result_hash)):
-            errors.append(f"INVALID_SEAL_DIGESTS_LINE_{idx}")
+            errors.append(f"INVALID_SEAL_DIGESTS_LINE_{line_no}")
             continue
 
         if isinstance(args_obj, dict):
             expected_args_hash = _sha256_hex(_canonical_json_bytes(args_obj))
             if not hmac.compare_digest(str(args_hash), expected_args_hash):
-                errors.append(f"EXECUTION_SEAL_ARGS_MISMATCH_LINE_{idx}")
+                errors.append(f"EXECUTION_SEAL_ARGS_MISMATCH_LINE_{line_no}")
                 continue
 
         if isinstance(result_obj, dict):
             expected_result_hash = _sha256_hex(_canonical_json_bytes(result_obj))
             if not hmac.compare_digest(str(result_hash), expected_result_hash):
-                errors.append(f"EXECUTION_SEAL_RESULT_MISMATCH_LINE_{idx}")
+                errors.append(f"EXECUTION_SEAL_RESULT_MISMATCH_LINE_{line_no}")
                 continue
 
         if witness_key is None:
             if not allow_partial_audit:
-                errors.append(f"MISSING_WITNESS_KEY_FOR_SEAL_LINE_{idx}")
-            continue
+                errors.append(f"MISSING_WITNESS_KEY_FOR_SEAL_LINE_{line_no}")
+        else:
+            commitment_id = rec.get("commitment_id")
+            commitment_seq = rec.get("commitment_seq")
+            commitment_hash = rec.get("commitment_hash")
+            tool_name = rec.get("tool_name")
+            policy_sha256 = rec.get("policy_sha256")
+            session_calls = rec.get("session_calls")
 
-        commitment_id = rec.get("commitment_id")
-        commitment_seq = rec.get("commitment_seq")
-        commitment_hash = rec.get("commitment_hash")
-        tool_name = rec.get("tool_name")
-        policy_sha256 = rec.get("policy_sha256")
-        session_calls = rec.get("session_calls")
+            if not (
+                isinstance(commitment_id, str)
+                and isinstance(commitment_seq, int)
+                and not isinstance(commitment_seq, bool)
+                and isinstance(commitment_hash, str)
+                and isinstance(tool_name, str)
+                and isinstance(session_calls, int)
+                and not isinstance(session_calls, bool)
+                and isinstance(seal_hmac, str)
+            ):
+                errors.append(f"INCOMPLETE_SEAL_BINDING_FIELDS_LINE_{line_no}")
+            else:
+                binding_bytes = _canonical_json_bytes(
+                    {
+                        "commitment_id": commitment_id,
+                        "commitment_seq": commitment_seq,
+                        "commitment_hash": commitment_hash,
+                        "tool_name": tool_name,
+                        "args_sha256": args_hash,
+                        "policy_sha256": policy_sha256,
+                        "session_calls": session_calls,
+                        "result_sha256": result_hash,
+                    }
+                )
+                expected_hmac = hmac.new(witness_key, binding_bytes, hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(seal_hmac, expected_hmac):
+                    errors.append(f"EXECUTION_SEAL_HMAC_MISMATCH_LINE_{line_no}")
+                else:
+                    verified_mac_entries += 1
 
-        if not (
-            isinstance(commitment_id, str)
-            and isinstance(commitment_seq, int)
-            and not isinstance(commitment_seq, bool)
-            and isinstance(commitment_hash, str)
-            and isinstance(tool_name, str)
-            and isinstance(session_calls, int)
-            and not isinstance(session_calls, bool)
-            and isinstance(seal_hmac, str)
-        ):
-            errors.append(f"INCOMPLETE_SEAL_BINDING_FIELDS_LINE_{idx}")
-            continue
+        actual_seq = rec.get("seal_seq")
+        actual_prev_hash = rec.get("prev_seal_hash")
+        actual_seal_hash = rec.get("seal_hash")
 
-        binding_bytes = _canonical_json_bytes(
-            {
-                "commitment_id": commitment_id,
-                "commitment_seq": commitment_seq,
-                "commitment_hash": commitment_hash,
-                "tool_name": tool_name,
-                "args_sha256": args_hash,
-                "policy_sha256": policy_sha256,
-                "session_calls": session_calls,
-                "result_sha256": result_hash,
-            }
+        has_any_chain_field = (
+            actual_seq is not None or actual_prev_hash is not None or actual_seal_hash is not None
         )
-        expected_hmac = hmac.new(witness_key, binding_bytes, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(seal_hmac, expected_hmac):
-            errors.append(f"EXECUTION_SEAL_HMAC_MISMATCH_LINE_{idx}")
-            continue
+        if has_any_chain_field:
+            chained_entries += 1
+            if not isinstance(actual_seq, int) or isinstance(actual_seq, bool) or actual_seq != idx:
+                chain_errors.append(f"EXECUTION_SEAL_SEQ_MISMATCH_LINE_{line_no}")
 
-        verified_mac_entries += 1
+            if not isinstance(actual_prev_hash, str) or actual_prev_hash != expected_prev_seal_hash:
+                chain_errors.append(f"EXECUTION_SEAL_PREV_HASH_MISMATCH_LINE_{line_no}")
+
+            recomputed_seal_hash = _compute_chained_seal_hash(
+                rec,
+                prev_seal_hash=actual_prev_hash if isinstance(actual_prev_hash, str) else "",
+                seal_seq=actual_seq if (isinstance(actual_seq, int) and not isinstance(actual_seq, bool)) else -1,
+            )
+            if not _is_sha256_hex(actual_seal_hash) or not hmac.compare_digest(
+                str(actual_seal_hash), recomputed_seal_hash
+            ):
+                chain_errors.append(f"EXECUTION_SEAL_HASH_MISMATCH_LINE_{line_no}")
+
+            if isinstance(actual_seal_hash, str) and actual_seal_hash:
+                expected_prev_seal_hash = actual_seal_hash
+                chain_head_hash = actual_seal_hash
+            else:
+                expected_prev_seal_hash = ""
+
+    errors.extend(chain_errors)
+    seal_chain_valid = len(chain_errors) == 0
 
     return {
         "valid": len(errors) == 0,
         "entries": len(lines),
         "verified_mac_entries": verified_mac_entries,
+        "seal_chain_valid": seal_chain_valid,
+        "seal_chain_entries": chained_entries,
+        "seal_chain_head_hash": chain_head_hash,
         "errors": errors,
     }
 
@@ -422,6 +487,12 @@ def _format_audit_text(payload: dict[str, Any]) -> str:
             f"(entries={exec_seals.get('entries')}, "
             f"verified_mac={exec_seals.get('verified_mac_entries')})"
         )
+        if exec_seals.get("seal_chain_entries", 0) > 0 or "seal_chain_valid" in exec_seals:
+            lines.append(
+                f"SEAL CHAIN     : {'PASS' if exec_seals.get('seal_chain_valid') else 'FAIL'} "
+                f"(chained_entries={exec_seals.get('seal_chain_entries')}, "
+                f"head={exec_seals.get('seal_chain_head_hash') or 'N/A'})"
+            )
 
     errors = payload.get("errors") or []
     if errors:
