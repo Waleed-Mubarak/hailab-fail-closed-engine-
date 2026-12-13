@@ -1,0 +1,16 @@
+# Local keys, secrets, and runtime artifacts
+keys/
+*.pem
+*.key
+*.enc
+*.log
+*.jsonl
+reports/
+
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+src/ephemeral_state/
+artifacts/
