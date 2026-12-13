@@ -456,51 +456,79 @@ def _resolve_witness_key(
     return None
 
 
+def _box_line(text: str, width: int = 66) -> str:
+    inner = width - 4
+    clipped = text if len(text) <= inner else text[: inner - 1] + "…"
+    return f"| {clipped.ljust(inner)} |"
+
+
 def _format_audit_text(payload: dict[str, Any]) -> str:
+    width = 66
+    border = "+" + "-" * (width - 2) + "+"
     status = "VALID" if payload.get("valid") else "INVALID"
-    lines = [
-        f"AUDIT STATUS : {status}",
-        f"AUDIT MODE   : {payload.get('audit_mode')}",
-        f"ENTRIES      : {payload.get('passport_entries')}",
-        f"HEAD HASH    : {payload.get('passport_head_hash') or 'N/A'}",
+
+    out: list[str] = [
+        border,
+        _box_line("HAILAB FORENSIC AUDIT REPORT", width),
+        border,
+        _box_line(f"AUDIT STATUS : {status}", width),
+        _box_line(f"AUDIT MODE   : {payload.get('audit_mode')}", width),
+        _box_line(f"ENTRIES      : {payload.get('passport_entries')}", width),
+        _box_line(f"HEAD HASH    : {payload.get('passport_head_hash') or 'N/A'}", width),
+        border,
     ]
 
     ind_checks = payload.get("independent_crypto", {}).get("checks", {})
-    if isinstance(ind_checks, dict):
-        lines.append("CRYPTO CHECKS:")
+    if isinstance(ind_checks, dict) and ind_checks:
+        out.append(_box_line("CRYPTO CHECKS", width))
         for k, v in ind_checks.items():
-            lines.append(f"  - {k}: {'PASS' if v else 'FAIL'}")
+            out.append(_box_line(f"  - {k}: {'PASS' if v else 'FAIL'}", width))
+        out.append(border)
 
     ext_ledger = payload.get("external_ledger_verification")
     if isinstance(ext_ledger, dict):
-        lines.append(
-            f"EXTERNAL LEDGER: {'PASS' if ext_ledger.get('valid') else 'FAIL'} "
-            f"(schema={ext_ledger.get('schema_kind')}, "
-            f"entries={ext_ledger.get('entries')}, "
-            f"head={ext_ledger.get('head_hash') or 'N/A'})"
+        out.append(_box_line("EXTERNAL LEDGER", width))
+        out.append(
+            _box_line(
+                f"  STATUS : {'PASS' if ext_ledger.get('valid') else 'FAIL'} "
+                f"({ext_ledger.get('schema_kind')}, entries={ext_ledger.get('entries')})",
+                width,
+            )
         )
+        out.append(_box_line(f"  HEAD   : {ext_ledger.get('head_hash') or 'N/A'}", width))
+        out.append(border)
 
     exec_seals = payload.get("execution_seals_verification")
     if isinstance(exec_seals, dict):
-        lines.append(
-            f"EXECUTION SEALS: {'PASS' if exec_seals.get('valid') else 'FAIL'} "
-            f"(entries={exec_seals.get('entries')}, "
-            f"verified_mac={exec_seals.get('verified_mac_entries')})"
+        out.append(_box_line("EXECUTION SEALS & CHAIN", width))
+        out.append(
+            _box_line(
+                f"EXECUTION SEALS: {'PASS' if exec_seals.get('valid') else 'FAIL'} "
+                f"(entries={exec_seals.get('entries')}, mac={exec_seals.get('verified_mac_entries')})",
+                width,
+            )
         )
         if exec_seals.get("seal_chain_entries", 0) > 0 or "seal_chain_valid" in exec_seals:
-            lines.append(
-                f"SEAL CHAIN     : {'PASS' if exec_seals.get('seal_chain_valid') else 'FAIL'} "
-                f"(chained_entries={exec_seals.get('seal_chain_entries')}, "
-                f"head={exec_seals.get('seal_chain_head_hash') or 'N/A'})"
+            out.append(
+                _box_line(
+                    f"SEAL CHAIN     : {'PASS' if exec_seals.get('seal_chain_valid') else 'FAIL'} "
+                    f"(chained={exec_seals.get('seal_chain_entries')})",
+                    width,
+                )
             )
+            out.append(
+                _box_line(f"  CHAIN HEAD   : {exec_seals.get('seal_chain_head_hash') or 'N/A'}", width)
+            )
+        out.append(border)
 
     errors = payload.get("errors") or []
     if errors:
-        lines.append("ERRORS:")
+        out.append(_box_line("ERRORS (FAIL-CLOSED)", width))
         for err in errors:
-            lines.append(f"  * {err}")
+            out.append(_box_line(f"  * {err}", width))
+        out.append(border)
 
-    return "\n".join(lines)
+    return "\n".join(out)
 
 
 def _render_output(payload: dict[str, Any], fmt: str) -> str:
