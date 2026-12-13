@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -21,6 +22,11 @@ from tools.forensic_passport import (
     build_forensic_passport,
     inspect_frozen_baseline,
     verify_forensic_passport,
+)
+from tools.guarded_refusal_executor import (
+    GuardedToolExecutor,
+    RefusalProofChain,
+    digest_obj,
 )
 from tools.ledger_identity import LedgerIdentityError, MonotonicLedgerGuard
 from tools.ledger_lock import LedgerLockError, exclusive_ledger_lock
@@ -131,7 +137,6 @@ def _load_last_execution_seal_unlocked(path: Path) -> tuple[int, str]:
     prev_seq = last_obj.get("seal_seq")
     prev_hash = last_obj.get("seal_hash")
 
-    # توافق خلفي إذا كان الملف السابق لا يحتوي على حقول السلسلة بعد
     if prev_seq is None and prev_hash is None:
         return 0, GENESIS_SEAL_HASH
 
@@ -551,6 +556,12 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], Path], dict[str, Any]]] = {
 }
 
 
+def _derive_strong_key(witness_key: bytes) -> bytes:
+    if len(witness_key) >= 32:
+        return witness_key
+    return hashlib.sha256(b"hailab-guarded-executor:" + witness_key).digest()
+
+
 class FailClosedMCPGate:
     def __init__(
         self,
@@ -567,10 +578,12 @@ class FailClosedMCPGate:
         lock_timeout_sec: float = 2.0,
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
+        session_id: str | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.passport_out = passport_out
         self.witness_key = witness_key
+        self.session_id = session_id or f"mcp-session-{uuid.uuid4().hex[:12]}"
         self.execution_ledger_path = (
             Path(execution_ledger_path) if execution_ledger_path is not None else None
         )
@@ -595,6 +608,21 @@ class FailClosedMCPGate:
         self._guard_lock = threading.RLock()
         self._consumed_commitment_ids: set[str] = set()
 
+        self.refusal_proof_chain = RefusalProofChain(
+            witness_key=_derive_strong_key(witness_key),
+            gate_id=f"mcp-gate:{self.session_id}",
+        )
+        self.guarded_executor = GuardedToolExecutor(
+            witness_key=_derive_strong_key(witness_key),
+            policy={"policy_sha256": "", "policy_verified": False},
+            refusal_chain=self.refusal_proof_chain,
+        )
+        for tool_name, handler in TOOL_HANDLERS.items():
+            self.guarded_executor.register_tool(
+                tool_name,
+                lambda args, _h=handler: _h(args, self.repo_root),
+            )
+
         try:
             self.witness_ledger = WitnessCommitmentLedger(witness_key)
         except WitnessCommitmentError as exc:
@@ -612,6 +640,21 @@ class FailClosedMCPGate:
             self.ledger_error = str(exc)
 
         self._load_and_verify_policy()
+        self._sync_guarded_executor_policy()
+
+    def _sync_guarded_executor_policy(self) -> None:
+        allowed_tools = (
+            list(self.policy_obj.get("allowed_tools") or [])
+            if isinstance(self.policy_obj, dict)
+            else list(TOOL_HANDLERS.keys())
+        )
+        policy_state = {
+            "policy_sha256": self.policy_sha256 or "",
+            "policy_verified": self.policy_verified,
+            "allowed_tools": allowed_tools,
+        }
+        self.guarded_executor.policy = policy_state
+        self.guarded_executor.policy_digest = digest_obj(policy_state)
 
     def _load_and_verify_policy(self) -> None:
         if self.policy_path is None:
@@ -860,7 +903,7 @@ class FailClosedMCPGate:
         arguments: dict[str, Any],
         commitment: Any,
     ) -> dict[str, Any]:
-        """ينفّذ الأداة فقط إذا كان الالتزام صادراً عن witness_ledger ولم يُستهلك من قبل."""
+        """ينفّذ الأداة فقط إذا كان الالتزام صادراً عن witness_ledger وGuardedToolExecutor ولم يُستهلك من قبل."""
         if self.witness_ledger is None:
             raise UnboundExecutionError(
                 "FAIL_CLOSED_WITNESS_UNAVAILABLE",
@@ -898,7 +941,31 @@ class FailClosedMCPGate:
                 )
                 self._consumed_commitment_ids.add(cid)
 
-            result = handler(working_args, self.repo_root)
+                self._sync_guarded_executor_policy()
+                single_use_commitment = self.guarded_executor.issue_commitment(
+                    commitment_id=f"guarded-{cid}-{self.session_calls}",
+                    session_id=self.session_id,
+                    tool_name=tool_name,
+                    expected_session_call=self.session_calls,
+                    args=working_args,
+                )
+                guarded_receipt = self.guarded_executor.execute(
+                    commitment=single_use_commitment,
+                    runtime_args=working_args,
+                )
+                if not guarded_receipt.allowed:
+                    proof_hash = (
+                        guarded_receipt.refusal_record.proof_hash
+                        if guarded_receipt.refusal_record is not None
+                        else None
+                    )
+                    raise UnboundExecutionError(
+                        f"GUARDED_EXECUTION_REFUSED:{guarded_receipt.reason_code}",
+                        f"GuardedToolExecutor refused execution ({guarded_receipt.reason_code}) [proof={proof_hash}]",
+                    )
+                assert isinstance(guarded_receipt.result, dict)
+                result = guarded_receipt.result
+
             execution_seal = _compute_execution_seal(
                 witness_key=self.witness_key,
                 commitment_id=commitment.commitment_id,
@@ -939,6 +1006,7 @@ class FailClosedMCPGate:
                     "commitment_seq": commitment.seq,
                     "commitment_hash": commitment.commitment_hash,
                 },
+                "guarded_commitment_id": single_use_commitment.commitment_id,
                 "execution_seal": execution_seal,
             }
             if chained_meta is not None:
