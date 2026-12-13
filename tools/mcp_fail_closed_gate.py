@@ -1114,12 +1114,7 @@ class FailClosedMCPGate:
                 zeroize_after_record=True,
             )
         except Exception as exc:
-            _zeroize_mutable_dict(arguments)
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32002, "message": f"TOOL_EXECUTION_ERROR:{exc}"},
-            }
+            return self._refusal_response(msg_id=msg_id, tool_name=tool_name, arguments=arguments, reasons=[f"TOOL_EXECUTION_ERROR:{exc}"], zeroize_after_record=True)
 
 
 def main(argv: list[str] | None = None) -> int:
