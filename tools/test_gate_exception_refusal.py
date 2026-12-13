@@ -42,7 +42,10 @@ class TestGateExceptionRefusal(unittest.TestCase):
             self.assertEqual(resp["error"].get("code"), -32001)
             self.assertIn("TOOL_EXECUTION_ERROR:boom", str(resp["error"]))
 
-            # 2. التحقق من تسجيل أثر الحادثة في السجل دون تسريب القيمة الحساسة
+            # 2. التحقق من تصفير المعاملات الحساسة في الذاكرة
+            self.assertEqual(args.get("secret"), "")
+
+            # 3. التحقق من تسجيل أثر الحادثة في السجل دون تسريب القيمة الحساسة
             self.assertTrue(ledger_path.exists(), "Expected ledger.jsonl to be created")
             lines = [
                 line
