@@ -805,9 +805,13 @@ class FailClosedMCPGate:
         tool_name: str,
         arguments: dict[str, Any],
         reasons: list[str],
-        zeroized: bool = False,
+        zeroize_after_record: bool = True,
     ) -> dict[str, Any]:
+        should_zeroize = zeroize_after_record and isinstance(arguments, dict) and len(arguments) > 0
+
         if self.ledger_corrupted or self.ledger is None:
+            if should_zeroize:
+                _zeroize_mutable_dict(arguments)
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -829,11 +833,13 @@ class FailClosedMCPGate:
                 tool_name=tool_name,
                 arguments=arguments,
                 reasons=reasons,
-                zeroized=zeroized,
+                zeroized=should_zeroize,
             )
         except (ValueError, LedgerLockError, LedgerIdentityError) as exc:
             self.ledger_corrupted = True
             self.ledger_error = str(exc)
+            if should_zeroize:
+                _zeroize_mutable_dict(arguments)
             lock_reasons = [*reasons, f"CORRUPTED_LEDGER_LOCKED:{self.ledger_error}"]
             return {
                 "jsonrpc": "2.0",
@@ -878,6 +884,10 @@ class FailClosedMCPGate:
             witness_key=self.witness_key,
             live_repo_root=self.repo_root,
         )
+
+        if should_zeroize:
+            _zeroize_mutable_dict(arguments)
+
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1050,6 +1060,7 @@ class FailClosedMCPGate:
                 tool_name=tool_name,
                 arguments=arguments,
                 reasons=["FORBIDDEN_EXTERNAL_WITNESS_COMMITMENT_IN_PARAMS"],
+                zeroize_after_record=True,
             )
 
         self.session_calls += 1
@@ -1061,6 +1072,7 @@ class FailClosedMCPGate:
                 tool_name=tool_name,
                 arguments=arguments,
                 reasons=reasons,
+                zeroize_after_record=True,
             )
 
         handler = TOOL_HANDLERS.get(tool_name)
@@ -1086,25 +1098,21 @@ class FailClosedMCPGate:
             )
             return {"jsonrpc": "2.0", "id": msg_id, "result": enriched_result}
         except WitnessCommitmentError as exc:
-            resp = self._refusal_response(
+            return self._refusal_response(
                 msg_id=msg_id,
                 tool_name=tool_name,
                 arguments=arguments,
                 reasons=[f"WITNESS_COMMITMENT_FAILED:{exc}"],
-                zeroized=True,
+                zeroize_after_record=True,
             )
-            _zeroize_mutable_dict(arguments)
-            return resp
         except UnboundExecutionError as exc:
-            resp = self._refusal_response(
+            return self._refusal_response(
                 msg_id=msg_id,
                 tool_name=tool_name,
                 arguments=arguments,
                 reasons=[f"{exc.code}:{exc.message}"],
-                zeroized=True,
+                zeroize_after_record=True,
             )
-            _zeroize_mutable_dict(arguments)
-            return resp
         except Exception as exc:
             _zeroize_mutable_dict(arguments)
             return {
