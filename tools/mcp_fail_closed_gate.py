@@ -32,6 +32,8 @@ except Exception:
     _policy_signer = None
 
 
+GENESIS_SEAL_HASH = "GENESIS"
+
 DEFAULT_ALLOWED_TOOLS: dict[str, dict[str, Any]] = {
     "read_repo_file": {
         "max_path_len": 200,
@@ -85,6 +87,60 @@ def _sha256_text(text: str) -> str:
 
 def _compute_receipt_hash(payload: dict[str, Any]) -> str:
     return _sha256_text(_canonical_json(payload))
+
+
+def compute_chained_seal_hash(record: dict[str, Any], prev_seal_hash: str, seal_seq: int) -> str:
+    seal = record.get("execution_seal") or {}
+    payload = {
+        "prev_seal_hash": prev_seal_hash,
+        "seal_seq": seal_seq,
+        "commitment_id": record.get("commitment_id"),
+        "commitment_seq": record.get("commitment_seq"),
+        "commitment_hash": record.get("commitment_hash"),
+        "tool_name": record.get("tool_name"),
+        "policy_sha256": record.get("policy_sha256"),
+        "session_calls": record.get("session_calls"),
+        "args_sha256": seal.get("args_sha256"),
+        "result_sha256": seal.get("result_sha256"),
+        "execution_hmac_sha256": seal.get("execution_hmac_sha256"),
+    }
+    return _sha256_text(_canonical_json(payload))
+
+
+def _load_last_execution_seal_unlocked(path: Path) -> tuple[int, str]:
+    if not path.exists():
+        return 0, GENESIS_SEAL_HASH
+
+    last_obj: dict[str, Any] | None = None
+    with path.open("r", encoding="utf-8") as f:
+        for line_no, raw_line in enumerate(f, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Corrupted execution seal ledger at line {line_no}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Invalid execution seal entry at line {line_no}")
+            last_obj = parsed
+
+    if last_obj is None:
+        return 0, GENESIS_SEAL_HASH
+
+    prev_seq = last_obj.get("seal_seq")
+    prev_hash = last_obj.get("seal_hash")
+
+    # توافق خلفي إذا كان الملف السابق لا يحتوي على حقول السلسلة بعد
+    if prev_seq is None and prev_hash is None:
+        return 0, GENESIS_SEAL_HASH
+
+    if not isinstance(prev_seq, int) or isinstance(prev_seq, bool) or prev_seq < 0:
+        raise ValueError("INVALID_PREVIOUS_SEAL_SEQ")
+    if not isinstance(prev_hash, str) or not prev_hash:
+        raise ValueError("INVALID_PREVIOUS_SEAL_HASH")
+
+    return prev_seq + 1, prev_hash
 
 
 def _build_binding_payload(
@@ -194,14 +250,24 @@ def verify_execution_seal(
 def _append_execution_seal_record(
     execution_ledger_path: Path,
     record: dict[str, Any],
-) -> None:
+) -> dict[str, Any]:
     path = Path(execution_ledger_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_ledger_lock(path):
+        seal_seq, prev_seal_hash = _load_last_execution_seal_unlocked(path)
+        enriched = dict(record)
+        enriched["seal_seq"] = seal_seq
+        enriched["prev_seal_hash"] = prev_seal_hash
+        enriched["seal_hash"] = compute_chained_seal_hash(
+            enriched,
+            prev_seal_hash=prev_seal_hash,
+            seal_seq=seal_seq,
+        )
         with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(json.dumps(enriched, ensure_ascii=False) + "\n")
             f.flush()
             os.fsync(f.fileno())
+        return enriched
 
 
 def _compute_policy_sha256(policy_obj: dict[str, Any]) -> str:
@@ -844,17 +910,9 @@ class FailClosedMCPGate:
                 session_calls=self.session_calls,
                 result=result,
             )
-            enriched = {
-                **result,
-                "witness_commitment": {
-                    "commitment_id": commitment.commitment_id,
-                    "commitment_seq": commitment.seq,
-                    "commitment_hash": commitment.commitment_hash,
-                },
-                "execution_seal": execution_seal,
-            }
+            chained_meta: dict[str, Any] | None = None
             if self.execution_ledger_path is not None:
-                _append_execution_seal_record(
+                persisted_rec = _append_execution_seal_record(
                     self.execution_ledger_path,
                     {
                         "commitment_id": commitment.commitment_id,
@@ -868,6 +926,23 @@ class FailClosedMCPGate:
                         "execution_seal": execution_seal,
                     },
                 )
+                chained_meta = {
+                    "seal_seq": persisted_rec["seal_seq"],
+                    "prev_seal_hash": persisted_rec["prev_seal_hash"],
+                    "seal_hash": persisted_rec["seal_hash"],
+                }
+
+            enriched = {
+                **result,
+                "witness_commitment": {
+                    "commitment_id": commitment.commitment_id,
+                    "commitment_seq": commitment.seq,
+                    "commitment_hash": commitment.commitment_hash,
+                },
+                "execution_seal": execution_seal,
+            }
+            if chained_meta is not None:
+                enriched["seal_chain"] = chained_meta
             return enriched
         except Exception:
             _zeroize_mutable_dict(working_args)
