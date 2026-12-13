@@ -32,6 +32,7 @@ class TestChainedExecutionSeals(unittest.TestCase):
         self.refusal_ledger = self.root / "refusal_ledger.jsonl"
         self.execution_ledger = self.root / "execution_seals.jsonl"
         self.passport_out = self.root / "gate_passport.json"
+        self.witness_key = self.WITNESS_KEY
 
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
@@ -165,7 +166,6 @@ class TestChainedExecutionSeals(unittest.TestCase):
 
         records = self._read_seal_lines()
         self.assertEqual(len(records), 3)
-        # حذف السجل الأوسط (index 1) يجعل السطر الثاني (الذي يصبح line 2) يحمل seq=2 و prev_seal_hash مختلفاً
         self._write_seal_lines([records[0], records[2]])
 
         exit_code, out = self._run_verifier(with_seals=True, output_format="json")
@@ -231,7 +231,7 @@ class TestChainedExecutionSeals(unittest.TestCase):
         self.assertFalse(report["execution_seals_verification"]["seal_chain_valid"])
         self.assertIn("EXECUTION_SEAL_HASH_MISMATCH_LINE_1", report["errors"])
 
-    def test_backward_compatibility_with_legacy_un-chained_seals(self) -> None:
+    def test_backward_compatibility_with_legacy_unchained_seals(self) -> None:
         gate = self._make_gate()
         resp = gate.handle_rpc_message(
             {
