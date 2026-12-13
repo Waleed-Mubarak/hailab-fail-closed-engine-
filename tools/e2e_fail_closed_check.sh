@@ -103,6 +103,9 @@ BAD_KEY_PING_OUT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' | P
   --witness-key-hex "$WITNESS_HEX")"
 echo "$BAD_KEY_PING_OUT" | grep -q '"policy_verified": false'
 
+echo "[3.5/6] Running guarded refusal executor unit tests..."
+PYTHONPATH="$REPO_ROOT" python3 -m unittest tools.test_guarded_refusal_executor -v >/dev/null
+
 echo "[4/6] Running live guarded agent on healthy ledger..."
 AGENT_OK_OUT="$(PYTHONPATH="$REPO_ROOT" python3 tools/live_guarded_agent.py \
   --repo-root "$REPO_ROOT" \
