@@ -33,8 +33,13 @@ class TestChainedExecutionSeals(unittest.TestCase):
         self.execution_ledger = self.root / "execution_seals.jsonl"
         self.passport_out = self.root / "gate_passport.json"
         self.witness_key = self.WITNESS_KEY
+        self._baseline_patcher = mock.patch(
+            "tools.mcp_fail_closed_gate.inspect_frozen_baseline", return_value={}
+        )
+        self._baseline_patcher.start()
 
     def tearDown(self) -> None:
+        self._baseline_patcher.stop()
         self.tmp_dir.cleanup()
 
     def _make_gate(self) -> FailClosedMCPGate:
