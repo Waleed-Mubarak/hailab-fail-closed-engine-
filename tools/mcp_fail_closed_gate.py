@@ -805,6 +805,7 @@ class FailClosedMCPGate:
         tool_name: str,
         arguments: dict[str, Any],
         reasons: list[str],
+        zeroized: bool = False,
     ) -> dict[str, Any]:
         if self.ledger_corrupted or self.ledger is None:
             return {
@@ -828,7 +829,7 @@ class FailClosedMCPGate:
                 tool_name=tool_name,
                 arguments=arguments,
                 reasons=reasons,
-                zeroized=False,
+                zeroized=zeroized,
             )
         except (ValueError, LedgerLockError, LedgerIdentityError) as exc:
             self.ledger_corrupted = True
@@ -954,14 +955,10 @@ class FailClosedMCPGate:
                     runtime_args=working_args,
                 )
                 if not guarded_receipt.allowed:
-                    proof_hash = (
-                        guarded_receipt.refusal_record.proof_hash
-                        if guarded_receipt.refusal_record is not None
-                        else None
-                    )
+                    proof_mac = getattr(guarded_receipt.refusal_record, "proof_mac", None)
                     raise UnboundExecutionError(
                         f"GUARDED_EXECUTION_REFUSED:{guarded_receipt.reason_code}",
-                        f"GuardedToolExecutor refused execution ({guarded_receipt.reason_code}) [proof={proof_hash}]",
+                        f"GuardedToolExecutor refused execution ({guarded_receipt.reason_code}) [proof_mac={proof_mac}]",
                     )
                 assert isinstance(guarded_receipt.result, dict)
                 result = guarded_receipt.result
@@ -1089,20 +1086,27 @@ class FailClosedMCPGate:
             )
             return {"jsonrpc": "2.0", "id": msg_id, "result": enriched_result}
         except WitnessCommitmentError as exc:
-            return self._refusal_response(
+            resp = self._refusal_response(
                 msg_id=msg_id,
                 tool_name=tool_name,
                 arguments=arguments,
                 reasons=[f"WITNESS_COMMITMENT_FAILED:{exc}"],
+                zeroized=True,
             )
+            _zeroize_mutable_dict(arguments)
+            return resp
         except UnboundExecutionError as exc:
-            return self._refusal_response(
+            resp = self._refusal_response(
                 msg_id=msg_id,
                 tool_name=tool_name,
                 arguments=arguments,
                 reasons=[f"{exc.code}:{exc.message}"],
+                zeroized=True,
             )
+            _zeroize_mutable_dict(arguments)
+            return resp
         except Exception as exc:
+            _zeroize_mutable_dict(arguments)
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
