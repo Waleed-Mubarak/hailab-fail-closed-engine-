@@ -237,6 +237,8 @@ class TestGateWitnessIntegration(unittest.TestCase):
         result_payload = dict(resp["result"])
         commitment_meta = result_payload.pop("witness_commitment")
         seal = result_payload.pop("execution_seal")
+        result_payload.pop("guarded_commitment_id", None)
+        result_payload.pop("seal_chain", None)
 
         self.assertTrue(
             verify_execution_seal(
