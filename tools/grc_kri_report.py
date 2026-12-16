@@ -24,6 +24,57 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _extract_reason_text(entry: dict[str, Any]) -> str:
+    parts: list[str] = []
+
+    for key in ("reason", "error", "code", "reason_code"):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val.strip())
+
+    reasons_list = entry.get("reasons")
+    if isinstance(reasons_list, list):
+        for item in reasons_list:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict):
+                for k in ("code", "reason", "message"):
+                    if isinstance(item.get(k), str) and item[k].strip():
+                        parts.append(item[k].strip())
+
+    checks = entry.get("checks")
+    if isinstance(checks, dict):
+        for check_name, passed in checks.items():
+            if passed is False:
+                parts.append(f"CHECK_FAILED:{check_name}")
+
+    return " | ".join(parts).upper()
+
+
+def _extract_status_text(entry: dict[str, Any]) -> str:
+    raw = entry.get("status") or entry.get("decision")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().upper()
+
+    receipt_type = str(entry.get("receipt_type") or "").strip().upper()
+    if receipt_type == "REFUSAL_RECEIPT":
+        return "REFUSED"
+
+    if "ok" in entry and isinstance(entry.get("ok"), bool):
+        return "OK" if entry["ok"] else "ERROR"
+
+    return ""
+
+
+def _extract_event_type_text(entry: dict[str, Any]) -> str:
+    raw = entry.get("event") or entry.get("type") or entry.get("receipt_type")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip().upper()
+    if "bundle_id" in entry or "checks" in entry:
+        return "BUNDLE_VERIFICATION"
+    return ""
+
+
 def analyze_ledger(ledger_path: Path) -> dict[str, Any]:
     if not ledger_path.exists():
         raise FileNotFoundError(f"Ledger file not found: {ledger_path}")
@@ -57,14 +108,9 @@ def analyze_ledger(ledger_path: Path) -> dict[str, Any]:
             control_failures += 1
             continue
 
-        status = str(entry.get("status") or entry.get("decision") or "").upper()
-        reason = str(
-            entry.get("reason")
-            or entry.get("error")
-            or entry.get("code")
-            or ""
-        ).upper()
-        event_type = str(entry.get("event") or entry.get("type") or "").upper()
+        status = _extract_status_text(entry)
+        reason = _extract_reason_text(entry)
+        event_type = _extract_event_type_text(entry)
 
         is_executed = status in {"ALLOW", "ALLOWED", "EXECUTED", "SUCCESS", "OK"}
         if is_executed:
@@ -73,6 +119,7 @@ def analyze_ledger(ledger_path: Path) -> dict[str, Any]:
                 entry.get("commitment_id")
                 or entry.get("commitment_hash")
                 or entry.get("commitment")
+                or "bundle_id" in entry
             )
             explicitly_unauthorized = (
                 entry.get("unauthorized") is True
@@ -81,10 +128,18 @@ def analyze_ledger(ledger_path: Path) -> dict[str, Any]:
             )
             if explicitly_unauthorized or not has_commitment:
                 unauthorized_executions += 1
-        elif status in {"DENY", "DENIED", "REFUSED", "REJECTED", "BLOCKED", "ERROR"}:
+        elif (
+            status in {"DENY", "DENIED", "REFUSED", "REJECTED", "BLOCKED", "ERROR"}
+            or str(entry.get("receipt_type") or "").upper() == "REFUSAL_RECEIPT"
+        ):
             refused_count += 1
 
-        if "POLICY" in reason or "UNAUTHORIZED" in reason or "SCOPE" in reason:
+        if (
+            "POLICY" in reason
+            or "UNAUTHORIZED" in reason
+            or "SCOPE" in reason
+            or "TOOL_NOT_ALLOWED" in reason
+        ):
             policy_violations += 1
 
         if "BYPASS" in reason or "DIRECT_HANDLER" in reason or "UNBOUND" in reason:
@@ -92,7 +147,17 @@ def analyze_ledger(ledger_path: Path) -> dict[str, Any]:
 
         if any(
             token in reason or token in event_type
-            for token in ("TAMPER", "HASH_MISMATCH", "SIGNATURE", "MAC", "CORRUPT", "INTEGRITY")
+            for token in (
+                "TAMPER",
+                "HASH_MISMATCH",
+                "SIGNATURE",
+                "MAC",
+                "CORRUPT",
+                "INTEGRITY",
+                "ERR_BUNDLE_INVALID",
+                "CHECK_FAILED:ARTIFACTS_INTEGRITY",
+                "CHECK_FAILED:MANIFEST_SCHEMA",
+            )
         ):
             integrity_failures += 1
 
