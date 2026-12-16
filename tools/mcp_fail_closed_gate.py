@@ -607,6 +607,7 @@ class FailClosedMCPGate:
 
         self._guard_lock = threading.RLock()
         self._consumed_commitment_ids: set[str] = set()
+        self._active_execution_grant: dict[str, Any] | None = None
 
         self.refusal_proof_chain = RefusalProofChain(
             witness_key=_derive_strong_key(witness_key),
@@ -620,7 +621,11 @@ class FailClosedMCPGate:
         for tool_name, handler in TOOL_HANDLERS.items():
             self.guarded_executor.register_tool(
                 tool_name,
-                lambda args, _h=handler: _h(args, self.repo_root),
+                lambda args, _t=tool_name, _h=handler: self._invoke_gated_handler(
+                    tool_name=_t,
+                    handler=_h,
+                    args=args,
+                ),
             )
 
         try:
@@ -641,6 +646,30 @@ class FailClosedMCPGate:
 
         self._load_and_verify_policy()
         self._sync_guarded_executor_policy()
+
+    def _invoke_gated_handler(
+        self,
+        *,
+        tool_name: str,
+        handler: Callable[[dict[str, Any], Path], dict[str, Any]],
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        with self._guard_lock:
+            grant = self._active_execution_grant
+            if (
+                not isinstance(grant, dict)
+                or grant.get("tool_name") != tool_name
+                or grant.get("session_id") != self.session_id
+                or grant.get("used") is not False
+                or not grant.get("token")
+            ):
+                raise UnboundExecutionError(
+                    "FAIL_CLOSED_GATE_BYPASS_BLOCKED",
+                    f"Direct or unbound invocation of tool '{tool_name}' outside active gate grant is forbidden",
+                )
+            grant["used"] = True
+            self._active_execution_grant = None
+        return handler(args, self.repo_root)
 
     def _sync_guarded_executor_policy(self) -> None:
         allowed_tools = (
@@ -960,10 +989,21 @@ class FailClosedMCPGate:
                     expected_session_call=self.session_calls,
                     args=working_args,
                 )
-                guarded_receipt = self.guarded_executor.execute(
-                    commitment=single_use_commitment,
-                    runtime_args=working_args,
-                )
+                grant_token = uuid.uuid4().hex
+                self._active_execution_grant = {
+                    "token": grant_token,
+                    "tool_name": tool_name,
+                    "session_id": self.session_id,
+                    "commitment_id": cid,
+                    "used": False,
+                }
+                try:
+                    guarded_receipt = self.guarded_executor.execute(
+                        commitment=single_use_commitment,
+                        runtime_args=working_args,
+                    )
+                finally:
+                    self._active_execution_grant = None
                 if not guarded_receipt.allowed:
                     proof_mac = getattr(guarded_receipt.refusal_record, "proof_mac", None)
                     raise UnboundExecutionError(
