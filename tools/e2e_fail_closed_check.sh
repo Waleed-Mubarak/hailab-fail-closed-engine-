@@ -32,7 +32,7 @@ PASSPORT_CORRUPTED="$WORK_DIR/corrupted_passport.json"
 BUNDLE_TAR="$WORK_DIR/signed_bundle.tar.gz"
 WITNESS_HEX="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
-echo "[1/6] Generating Ed25519 keys..."
+echo "[1/7] Generating Ed25519 keys..."
 openssl genpkey -algorithm Ed25519 -out "$PRIV_KEY" 2>/dev/null
 openssl pkey -in "$PRIV_KEY" -pubout -out "$PUB_KEY" 2>/dev/null
 openssl genpkey -algorithm Ed25519 -out "$WRONG_PRIV_KEY" 2>/dev/null
@@ -44,7 +44,7 @@ openssl genpkey -algorithm Ed25519 2>/dev/null | openssl pkey -pubout -out "$BUN
 
 cp "$POLICY_SRC" "$POLICY_COPY"
 
-echo "[2/6] Signing policy and testing tamper/wrong-key rejection..."
+echo "[2/7] Signing policy and testing tamper/wrong-key rejection..."
 PYTHONPATH="$REPO_ROOT" python3 tools/policy_signer.py sign \
   --policy "$POLICY_COPY" \
   --private-key "$PRIV_KEY" \
@@ -80,7 +80,7 @@ RC_TAMPERED_POLICY=$?
 set -e
 test "$RC_TAMPERED_POLICY" -eq 2
 
-echo "[3/6] Testing fail-closed gate startup & refused tool call..."
+echo "[3/7] Testing fail-closed gate startup & refused tool call..."
 PING_OUT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' | PYTHONPATH="$REPO_ROOT" python3 tools/mcp_fail_closed_gate.py \
   --repo-root "$REPO_ROOT" \
   --policy "$POLICY_COPY" \
@@ -103,10 +103,11 @@ BAD_KEY_PING_OUT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' | P
   --witness-key-hex "$WITNESS_HEX")"
 echo "$BAD_KEY_PING_OUT" | grep -q '"policy_verified": false'
 
-echo "[3.5/6] Running guarded refusal executor unit tests..."
+echo "[3.5/7] Running unit tests..."
 PYTHONPATH="$REPO_ROOT" python3 -m unittest tools.test_guarded_refusal_executor -v >/dev/null
+PYTHONPATH="$REPO_ROOT" python3 -m unittest tools.test_grc_kri_report -v >/dev/null
 
-echo "[4/6] Running live guarded agent on healthy ledger..."
+echo "[4/7] Running live guarded agent on healthy ledger..."
 AGENT_OK_OUT="$(PYTHONPATH="$REPO_ROOT" python3 tools/live_guarded_agent.py \
   --repo-root "$REPO_ROOT" \
   --mock-llm \
@@ -114,7 +115,7 @@ AGENT_OK_OUT="$(PYTHONPATH="$REPO_ROOT" python3 tools/live_guarded_agent.py \
   --passport-out "$PASSPORT_OK")"
 echo "$AGENT_OK_OUT" | grep -q '"passport_verified": true'
 
-echo "[5/6] Testing corrupted ledger fail-closed lock..."
+echo "[5/7] Testing corrupted ledger fail-closed lock..."
 cp "$LEDGER_OK" "$LEDGER_CORRUPTED"
 python3 - "$LEDGER_CORRUPTED" <<'PY'
 import json, sys
@@ -133,7 +134,7 @@ AGENT_CORRUPT_OUT="$(PYTHONPATH="$REPO_ROOT" python3 tools/live_guarded_agent.py
   --passport-out "$PASSPORT_CORRUPTED")"
 echo "$AGENT_CORRUPT_OUT" | grep -q 'CORRUPTED_LEDGER_LOCKED'
 
-echo "[6/6] Exporting signed audit bundle and verifying internal + external checks..."
+echo "[6/7] Exporting signed audit bundle and verifying internal + external checks..."
 PYTHONPATH="$REPO_ROOT" python3 tools/export_audit_bundle.py \
   --passport "$PASSPORT_OK" \
   --ledger "$LEDGER_OK" \
@@ -159,5 +160,31 @@ PYTHONPATH="$REPO_ROOT" python3 tools/verify_audit_bundle.py \
 RC_BUNDLE_WRONG_KEY=$?
 set -e
 test "$RC_BUNDLE_WRONG_KEY" -eq 2
+
+echo "[7/7] Checking GRC KRI report on healthy and corrupted ledgers..."
+KRI_OK_OUT="$(PYTHONPATH="$REPO_ROOT" python3 tools/grc_kri_report.py --ledger "$LEDGER_OK" --format json)"
+echo "$KRI_OK_OUT" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+ind = data["indicators"]
+counts = data["raw_counts"]
+
+assert data["total_events"] >= 1, f"Expected events in healthy ledger: {data}"
+assert counts["unauthorized_executions"] == 0, f"Unexpected unauthorized executions: {counts}"
+assert ind["unauthorized_execution_rate_pct"] == 0.0, f"Unexpected unauthorized rate: {ind}"
+assert counts["bypass_attempts"] == 0, f"Unexpected bypass attempts: {counts}"
+assert ind["gateway_bypass_attempts"] == 0, f"Unexpected gateway bypass KRI: {ind}"
+assert counts["integrity_failures"] == 0, f"Unexpected integrity failures in healthy ledger: {counts}"
+'
+
+KRI_CORRUPT_OUT="$(PYTHONPATH="$REPO_ROOT" python3 tools/grc_kri_report.py --ledger "$LEDGER_CORRUPTED" --format json)"
+echo "$KRI_CORRUPT_OUT" | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+counts = data["raw_counts"]
+
+assert counts["bypass_attempts"] == 0, f"Unexpected bypass attempts in corrupted ledger: {counts}"
+assert counts["integrity_failures"] >= 1, f"Expected integrity failure in corrupted ledger: {counts}"
+'
 
 echo "ALL E2E FAIL-CLOSED CHECKS PASSED."
