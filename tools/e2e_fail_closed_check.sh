@@ -25,6 +25,11 @@ BUNDLE_PRIV="$WORK_DIR/bundle_ed25519_priv.pem"
 BUNDLE_PUB="$WORK_DIR/bundle_ed25519_pub.pem"
 BUNDLE_WRONG_PUB="$WORK_DIR/bundle_wrong_ed25519_pub.pem"
 
+GATE_OK_LEDGER="$WORK_DIR/gate_ok_ledger.jsonl"
+GATE_OK_PASSPORT="$WORK_DIR/gate_ok_passport.json"
+GATE_BAD_LEDGER="$WORK_DIR/gate_bad_ledger.jsonl"
+GATE_BAD_PASSPORT="$WORK_DIR/gate_bad_passport.json"
+
 LEDGER_OK="$WORK_DIR/agent_ledger.jsonl"
 PASSPORT_OK="$WORK_DIR/agent_passport.json"
 LEDGER_CORRUPTED="$WORK_DIR/corrupted_ledger.jsonl"
@@ -80,15 +85,15 @@ RC_TAMPERED_POLICY=$?
 set -e
 test "$RC_TAMPERED_POLICY" -eq 2
 
-echo "[3/7] Testing fail-closed gate startup & refused tool call..."
+echo "[3/7] Testing fail-closed gate startup & wrong policy key..."
 PING_OUT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' | PYTHONPATH="$REPO_ROOT" python3 tools/mcp_fail_closed_gate.py \
   --repo-root "$REPO_ROOT" \
   --policy "$POLICY_COPY" \
   --policy-sig "$SIG_OUT" \
   --policy-public-key "$PUB_KEY" \
   --require-policy-signature \
-  --ledger "$WORK_DIR/gate_ledger.jsonl" \
-  --passport-out "$WORK_DIR/gate_passport.json" \
+  --ledger "$GATE_OK_LEDGER" \
+  --passport-out "$GATE_OK_PASSPORT" \
   --witness-key-hex "$WITNESS_HEX")"
 echo "$PING_OUT" | grep -q '"policy_verified": true'
 
@@ -98,12 +103,13 @@ BAD_KEY_PING_OUT="$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"ping"}' | P
   --policy-sig "$SIG_OUT" \
   --policy-public-key "$WRONG_PUB_KEY" \
   --require-policy-signature \
-  --ledger "$WORK_DIR/gate_ledger.jsonl" \
-  --passport-out "$WORK_DIR/gate_passport.json" \
+  --ledger "$GATE_BAD_LEDGER" \
+  --passport-out "$GATE_BAD_PASSPORT" \
   --witness-key-hex "$WITNESS_HEX")"
 echo "$BAD_KEY_PING_OUT" | grep -q '"policy_verified": false'
 
-echo "[3.5/7] Running unit tests..."
+echo "[3.5/7] Running AST bypass check and unit tests..."
+PYTHONPATH="$REPO_ROOT" python3 tools/check_no_direct_handler_call.py >/dev/null
 PYTHONPATH="$REPO_ROOT" python3 -m unittest tools.test_guarded_refusal_executor -v >/dev/null
 PYTHONPATH="$REPO_ROOT" python3 -m unittest tools.test_grc_kri_report -v >/dev/null
 
@@ -186,5 +192,17 @@ counts = data["raw_counts"]
 assert counts["bypass_attempts"] == 0, f"Unexpected bypass attempts in corrupted ledger: {counts}"
 assert counts["integrity_failures"] >= 1, f"Expected integrity failure in corrupted ledger: {counts}"
 '
+
+python3 - "$KRI_OK_OUT" "$KRI_CORRUPT_OUT" <<'PY'
+import json, sys
+ok_data = json.loads(sys.argv[1])
+bad_data = json.loads(sys.argv[2])
+print(
+    f"E2E SUMMARY | Healthy events={ok_data['total_events']}, "
+    f"integrity_failures={ok_data['raw_counts']['integrity_failures']} | "
+    f"Corrupted integrity_failures={bad_data['raw_counts']['integrity_failures']}, "
+    f"bypass_attempts={bad_data['raw_counts']['bypass_attempts']}"
+)
+PY
 
 echo "ALL E2E FAIL-CLOSED CHECKS PASSED."
