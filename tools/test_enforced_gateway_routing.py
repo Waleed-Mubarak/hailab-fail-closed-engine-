@@ -15,9 +15,7 @@ DEFAULT_TEST_WITNESS_KEY = bytes.fromhex(
 
 class TestEnforcedGatewayRouting(unittest.TestCase):
     def _make_gate(self, tmp_path: Path) -> FailClosedMCPGate:
-        repo_root = tmp_path / "repo"
-        repo_root.mkdir(parents=True, exist_ok=True)
-        (repo_root / "README.md").write_text("test repo content\n", encoding="utf-8")
+        repo_root = Path(__file__).resolve().parents[1]
 
         return FailClosedMCPGate(
             repo_root=repo_root,
