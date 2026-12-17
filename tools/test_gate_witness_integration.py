@@ -239,6 +239,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
         seal = result_payload.pop("execution_seal")
         result_payload.pop("guarded_commitment_id", None)
         result_payload.pop("seal_chain", None)
+        caller_ctx_hash = result_payload.pop("caller_context_sha256", None)
 
         self.assertTrue(
             verify_execution_seal(
@@ -246,6 +247,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
                 commitment_id=commitment_meta["commitment_id"],
                 commitment_seq=commitment_meta["commitment_seq"],
                 commitment_hash=commitment_meta["commitment_hash"],
+                caller_context_sha256=caller_ctx_hash,
                 tool_name="read_repo_file",
                 arguments=args,
                 policy_sha256=self.gate.policy_sha256,
@@ -262,6 +264,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
                 commitment_id=commitment_meta["commitment_id"],
                 commitment_seq=commitment_meta["commitment_seq"],
                 commitment_hash=commitment_meta["commitment_hash"],
+                caller_context_sha256=caller_ctx_hash,
                 tool_name="read_repo_file",
                 arguments=args,
                 policy_sha256=self.gate.policy_sha256,
@@ -277,6 +280,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
                 commitment_id=commitment_meta["commitment_id"],
                 commitment_seq=commitment_meta["commitment_seq"],
                 commitment_hash=commitment_meta["commitment_hash"],
+                caller_context_sha256=caller_ctx_hash,
                 tool_name="read_repo_file",
                 arguments={"path": "OTHER.md"},
                 policy_sha256=self.gate.policy_sha256,
@@ -292,6 +296,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
                 commitment_id=commitment_meta["commitment_id"],
                 commitment_seq=commitment_meta["commitment_seq"],
                 commitment_hash=commitment_meta["commitment_hash"],
+                caller_context_sha256=caller_ctx_hash,
                 tool_name="read_repo_file",
                 arguments=args,
                 policy_sha256=self.gate.policy_sha256,
@@ -307,6 +312,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
                 commitment_id=commitment_meta["commitment_id"],
                 commitment_seq=commitment_meta["commitment_seq"],
                 commitment_hash="0" * len(commitment_meta["commitment_hash"]),
+                caller_context_sha256=caller_ctx_hash,
                 tool_name="read_repo_file",
                 arguments=args,
                 policy_sha256=self.gate.policy_sha256,
@@ -322,6 +328,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
                 commitment_id=commitment_meta["commitment_id"],
                 commitment_seq=commitment_meta["commitment_seq"],
                 commitment_hash=commitment_meta["commitment_hash"],
+                caller_context_sha256=caller_ctx_hash,
                 tool_name="read_repo_file",
                 arguments=args,
                 policy_sha256="forged-policy-sha256",
@@ -340,6 +347,7 @@ class TestGateWitnessIntegration(unittest.TestCase):
                 commitment_id=commitment_meta["commitment_id"],
                 commitment_seq=commitment_meta["commitment_seq"],
                 commitment_hash=commitment_meta["commitment_hash"],
+                caller_context_sha256=caller_ctx_hash,
                 tool_name="read_repo_file",
                 arguments=args,
                 policy_sha256=self.gate.policy_sha256,
