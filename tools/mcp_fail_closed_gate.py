@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import subprocess
 import sys
 import threading
 import uuid
@@ -59,6 +60,122 @@ class UnboundExecutionError(PermissionError):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class KeyProviderError(RuntimeError):
+    """يُرفع عند فشل توفير مفتاح أو توقيع/HMAC من مزوّد المفاتيح أو KMS/HSM."""
+
+
+class KeyProvider:
+    """واجهة مجردة لعزل المفاتيح وعمليات التوقيع/HMAC حسب الغرض."""
+
+    def get_key(self, purpose: str) -> bytes:
+        raise NotImplementedError
+
+    def compute_hmac_sha256(self, purpose: str, payload: bytes) -> str:
+        key = self.get_key(purpose)
+        return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+    def verify_hmac_sha256(self, purpose: str, payload: bytes, expected_hex: str) -> bool:
+        computed = self.compute_hmac_sha256(purpose, payload)
+        return hmac.compare_digest(computed, expected_hex)
+
+
+class StaticKeyProvider(KeyProvider):
+    """مزوّد يعتمد على مفتاح أساس مع اشتقاق مفاتيح معزولة لكل غرض."""
+
+    def __init__(self, root_key: bytes, purpose_keys: dict[str, bytes] | None = None) -> None:
+        if not isinstance(root_key, (bytes, bytearray)) or len(root_key) == 0:
+            raise KeyProviderError("EMPTY_ROOT_KEY")
+        self._root_key = bytes(root_key)
+        self._purpose_keys: dict[str, bytes] = {
+            k: bytes(v)
+            for k, v in (purpose_keys or {}).items()
+            if isinstance(v, (bytes, bytearray)) and len(v) > 0
+        }
+
+    def get_key(self, purpose: str) -> bytes:
+        if purpose in self._purpose_keys:
+            return self._purpose_keys[purpose]
+        if purpose == "witness":
+            return self._root_key
+        domain_tag = f"hailab-key-isolation:{purpose}:".encode("utf-8")
+        return hashlib.sha256(domain_tag + self._root_key).digest()
+
+
+class EnvKeyProvider(StaticKeyProvider):
+    """مزوّد يقرأ مفاتيح معزولة حسب الغرض من متغيرات البيئة عند توفرها."""
+
+    PURPOSE_ENV_VARS: dict[str, str] = {
+        "witness": "HAILAB_WITNESS_KEY_HEX",
+        "seal": "HAILAB_SEAL_KEY_HEX",
+        "executor": "HAILAB_EXECUTOR_KEY_HEX",
+        "passport": "HAILAB_PASSPORT_KEY_HEX",
+    }
+
+    def __init__(
+        self,
+        fallback_root_key: bytes,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        source_env = env if env is not None else os.environ
+        purpose_keys: dict[str, bytes] = {}
+        for purpose, var_name in self.PURPOSE_ENV_VARS.items():
+            raw_hex = source_env.get(var_name, "").strip()
+            if raw_hex:
+                try:
+                    purpose_keys[purpose] = bytes.fromhex(raw_hex)
+                except ValueError as exc:
+                    raise KeyProviderError(f"INVALID_HEX_IN_ENV:{var_name}:{exc}") from exc
+        super().__init__(fallback_root_key, purpose_keys=purpose_keys)
+
+
+class ExternalKMSKeyProvider(KeyProvider):
+    """
+    خطاف تكامل خارجي (KMS/HSM hook) لحساب HMAC عبر أمر خارجي دون إخراج المفتاح الخام.
+    يتوقع أن يقبل الأمر: <cmd> --purpose <purpose> مع تمرير الحمولة بصيغة hex عبر stdin،
+    ويطبع hex digest في stdout.
+    """
+
+    def __init__(
+        self,
+        *,
+        command: list[str],
+        fallback_provider: KeyProvider | None = None,
+        timeout_sec: float = 3.0,
+    ) -> None:
+        if not command or not all(isinstance(part, str) and part.strip() for part in command):
+            raise KeyProviderError("INVALID_KMS_COMMAND")
+        self._command = list(command)
+        self._fallback = fallback_provider
+        self._timeout_sec = timeout_sec
+
+    def get_key(self, purpose: str) -> bytes:
+        if self._fallback is not None:
+            return self._fallback.get_key(purpose)
+        raise KeyProviderError(f"RAW_KEY_UNAVAILABLE_IN_EXTERNAL_KMS:{purpose}")
+
+    def compute_hmac_sha256(self, purpose: str, payload: bytes) -> str:
+        try:
+            proc = subprocess.run(
+                [*self._command, "--purpose", purpose],
+                input=payload.hex() + "\n",
+                text=True,
+                capture_output=True,
+                timeout=self._timeout_sec,
+                check=False,
+            )
+        except Exception as exc:
+            raise KeyProviderError(f"KMS_HMAC_EXEC_FAILED:{purpose}:{exc}") from exc
+
+        if proc.returncode != 0:
+            raise KeyProviderError(
+                f"KMS_HMAC_NONZERO_EXIT:{purpose}:rc={proc.returncode}:{(proc.stderr or '').strip()}"
+            )
+        digest_hex = (proc.stdout or "").strip().lower()
+        if len(digest_hex) != 64 or any(c not in "0123456789abcdef" for c in digest_hex):
+            raise KeyProviderError(f"KMS_HMAC_INVALID_DIGEST:{purpose}")
+        return digest_hex
 
 
 def _zeroize_mutable_dict(target: dict[str, Any] | None) -> None:
@@ -235,7 +352,8 @@ def _build_binding_payload(
 
 def _compute_execution_seal(
     *,
-    witness_key: bytes,
+    witness_key: bytes | None = None,
+    key_provider: KeyProvider | None = None,
     commitment_id: str,
     commitment_seq: int,
     commitment_hash: str,
@@ -246,6 +364,7 @@ def _compute_execution_seal(
     session_calls: int,
     result: dict[str, Any],
 ) -> dict[str, str]:
+    provider = key_provider or StaticKeyProvider(witness_key or b"")
     args_sha256 = _sha256_text(_canonical_json(arguments))
     result_sha256 = _sha256_text(_canonical_json(result))
     canonical_binding = _build_binding_payload(
@@ -259,7 +378,7 @@ def _compute_execution_seal(
         session_calls=session_calls,
         result_sha256=result_sha256,
     )
-    execution_hmac = hmac.new(witness_key, canonical_binding, hashlib.sha256).hexdigest()
+    execution_hmac = provider.compute_hmac_sha256("seal", canonical_binding)
     return {
         "args_sha256": args_sha256,
         "result_sha256": result_sha256,
@@ -269,7 +388,8 @@ def _compute_execution_seal(
 
 def verify_execution_seal(
     *,
-    witness_key: bytes,
+    witness_key: bytes | None = None,
+    key_provider: KeyProvider | None = None,
     commitment_id: str,
     commitment_seq: int,
     commitment_hash: str,
@@ -301,6 +421,7 @@ def verify_execution_seal(
     ):
         return False
 
+    provider = key_provider or StaticKeyProvider(witness_key or b"")
     canonical_binding = _build_binding_payload(
         commitment_id=commitment_id,
         commitment_seq=commitment_seq,
@@ -312,8 +433,7 @@ def verify_execution_seal(
         session_calls=session_calls,
         result_sha256=expected_result_hash,
     )
-    expected_hmac = hmac.new(witness_key, canonical_binding, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(provided_hmac, expected_hmac)
+    return provider.verify_hmac_sha256("seal", canonical_binding, provided_hmac)
 
 
 def _append_execution_seal_record(
@@ -627,10 +747,10 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], Path], dict[str, Any]]] = {
 }
 
 
-def _derive_strong_key(witness_key: bytes) -> bytes:
-    if len(witness_key) >= 32:
-        return witness_key
-    return hashlib.sha256(b"hailab-guarded-executor:" + witness_key).digest()
+def _derive_strong_key(key_material: bytes) -> bytes:
+    if len(key_material) >= 32:
+        return key_material
+    return hashlib.sha256(b"hailab-guarded-executor:" + key_material).digest()
 
 
 class FailClosedMCPGate:
@@ -647,13 +767,15 @@ class FailClosedMCPGate:
         policy_public_key_path: Path | None = None,
         require_policy_signature: bool = False,
         require_caller_context: bool = False,
+        key_provider: KeyProvider | None = None,
         lock_timeout_sec: float = 2.0,
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
         session_id: str | None = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
-        self.passport_out = passport_out
+        self.ledger_path = Path(ledger_path)
+        self.passport_out = Path(passport_out)
         self.witness_key = witness_key
         self.session_id = session_id or f"mcp-session-{uuid.uuid4().hex[:12]}"
         self.execution_ledger_path = (
@@ -672,6 +794,10 @@ class FailClosedMCPGate:
         self.witness_ledger: WitnessCommitmentLedger | None = None
         self.witness_error: str | None = None
 
+        self.key_provider: KeyProvider | None = None
+        self.key_provider_error: str | None = None
+
+        self.isolation_errors: list[str] = []
         self.policy_obj: dict[str, Any] | None = None
         self.policy_sha256: str | None = None
         self.policy_verified = False
@@ -680,30 +806,46 @@ class FailClosedMCPGate:
 
         self._guard_lock = threading.RLock()
         self._consumed_commitment_ids: set[str] = set()
+        self._active_execution_grant: dict[str, Any] | None = None
+
+        self._validate_ledger_path_isolation()
+
+        try:
+            self.key_provider = key_provider or EnvKeyProvider(witness_key)
+            effective_witness_key = self.key_provider.get_key("witness")
+            effective_executor_key = _derive_strong_key(self.key_provider.get_key("executor"))
+        except Exception as exc:
+            self.key_provider_error = str(exc)
+            effective_witness_key = witness_key
+            effective_executor_key = _derive_strong_key(witness_key)
 
         self.refusal_proof_chain = RefusalProofChain(
-            witness_key=_derive_strong_key(witness_key),
+            witness_key=effective_executor_key,
             gate_id=f"mcp-gate:{self.session_id}",
         )
         self.guarded_executor = GuardedToolExecutor(
-            witness_key=_derive_strong_key(witness_key),
+            witness_key=effective_executor_key,
             policy={"policy_sha256": "", "policy_verified": False},
             refusal_chain=self.refusal_proof_chain,
         )
         for tool_name, handler in TOOL_HANDLERS.items():
             self.guarded_executor.register_tool(
                 tool_name,
-                lambda args, _h=handler: _h(args, self.repo_root),
+                lambda args, _t=tool_name, _h=handler: self._invoke_gated_handler(
+                    tool_name=_t,
+                    handler=_h,
+                    args=args,
+                ),
             )
 
         try:
-            self.witness_ledger = WitnessCommitmentLedger(witness_key)
+            self.witness_ledger = WitnessCommitmentLedger(effective_witness_key)
         except WitnessCommitmentError as exc:
             self.witness_error = str(exc)
 
         try:
             self.ledger = PersistentRefusalLedger(
-                ledger_path,
+                self.ledger_path,
                 lock_timeout_sec=lock_timeout_sec,
                 lock_dir=lock_dir,
                 watermark_path=watermark_path,
@@ -714,6 +856,42 @@ class FailClosedMCPGate:
 
         self._load_and_verify_policy()
         self._sync_guarded_executor_policy()
+
+    def _validate_ledger_path_isolation(self) -> None:
+        resolved_refusal = self.ledger_path.resolve()
+        if self.execution_ledger_path is not None:
+            resolved_exec = self.execution_ledger_path.resolve()
+            if resolved_refusal == resolved_exec:
+                self.isolation_errors.append("LEDGER_PATH_COLLISION:REFUSAL_EQUALS_EXECUTION")
+        resolved_passport = self.passport_out.resolve()
+        if resolved_refusal == resolved_passport:
+            self.isolation_errors.append("PASSPORT_PATH_COLLISION:REFUSAL_EQUALS_PASSPORT")
+        if self.execution_ledger_path is not None and self.execution_ledger_path.resolve() == resolved_passport:
+            self.isolation_errors.append("PASSPORT_PATH_COLLISION:EXECUTION_EQUALS_PASSPORT")
+
+    def _invoke_gated_handler(
+        self,
+        *,
+        tool_name: str,
+        handler: Callable[[dict[str, Any], Path], dict[str, Any]],
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        with self._guard_lock:
+            grant = self._active_execution_grant
+            if (
+                not isinstance(grant, dict)
+                or grant.get("tool_name") != tool_name
+                or grant.get("session_id") != self.session_id
+                or grant.get("used") is not False
+                or not grant.get("token")
+            ):
+                raise UnboundExecutionError(
+                    "FAIL_CLOSED_GATE_BYPASS_BLOCKED",
+                    f"Direct or unbound invocation of tool '{tool_name}' outside active gate grant is forbidden",
+                )
+            grant["used"] = True
+            self._active_execution_grant = None
+        return handler(args, self.repo_root)
 
     def _sync_guarded_executor_policy(self) -> None:
         allowed_tools = (
@@ -918,6 +1096,14 @@ class FailClosedMCPGate:
     ) -> list[str]:
         reasons: list[str] = []
 
+        if self.isolation_errors:
+            reasons.extend(self.isolation_errors)
+            return reasons
+
+        if self.key_provider_error is not None or self.key_provider is None:
+            reasons.append(f"KEY_PROVIDER_UNAVAILABLE:{self.key_provider_error}")
+            return reasons
+
         if self.witness_error is not None or self.witness_ledger is None:
             reasons.append(f"WITNESS_LEDGER_UNAVAILABLE:{self.witness_error}")
             return reasons
@@ -1054,6 +1240,11 @@ class FailClosedMCPGate:
                 },
             }
 
+        passport_key = (
+            self.key_provider.get_key("passport")
+            if self.key_provider is not None
+            else self.witness_key
+        )
         passport_doc = build_forensic_passport(
             repo_root=self.repo_root,
             ephemeral_payload={"records": self.ledger.records},
@@ -1071,7 +1262,7 @@ class FailClosedMCPGate:
                 "policy_verified": self.policy_verified,
                 "caller_context_sha256": caller_context_sha256,
             },
-            witness_key=self.witness_key,
+            witness_key=passport_key,
         )
         self.passport_out.parent.mkdir(parents=True, exist_ok=True)
         self.passport_out.write_text(
@@ -1080,7 +1271,7 @@ class FailClosedMCPGate:
         )
         report = verify_forensic_passport(
             passport_doc,
-            witness_key=self.witness_key,
+            witness_key=passport_key,
             live_repo_root=self.repo_root,
         )
 
@@ -1117,6 +1308,11 @@ class FailClosedMCPGate:
         caller_context_sha256: str | None = None,
     ) -> dict[str, Any]:
         """ينفّذ الأداة فقط إذا كان الالتزام صادراً عن witness_ledger وGuardedToolExecutor ولم يُستهلك من قبل."""
+        if self.key_provider_error is not None or self.key_provider is None:
+            raise UnboundExecutionError(
+                "FAIL_CLOSED_KEY_PROVIDER_UNAVAILABLE",
+                f"Key provider is unavailable: {self.key_provider_error}",
+            )
         if self.witness_ledger is None:
             raise UnboundExecutionError(
                 "FAIL_CLOSED_WITNESS_UNAVAILABLE",
@@ -1162,10 +1358,25 @@ class FailClosedMCPGate:
                     expected_session_call=self.session_calls,
                     args=working_args,
                 )
-                guarded_receipt = self.guarded_executor.execute(
-                    commitment=single_use_commitment,
-                    runtime_args=working_args,
-                )
+                grant_token = uuid.uuid4().hex
+                self._active_execution_grant = {
+                    "token": grant_token,
+                    "tool_name": tool_name,
+                    "session_id": self.session_id,
+                    "commitment_id": cid,
+                    "used": False,
+                }
+                try:
+                    guarded_receipt = self.guarded_executor.execute(
+                        commitment=single_use_commitment,
+                        runtime_args=working_args,
+                    )
+                finally:
+                    if isinstance(self._active_execution_grant, dict):
+                        self._active_execution_grant["used"] = True
+                        self._active_execution_grant["token"] = None
+                    self._active_execution_grant = None
+
                 if not guarded_receipt.allowed:
                     proof_mac = getattr(guarded_receipt.refusal_record, "proof_mac", None)
                     raise UnboundExecutionError(
@@ -1176,7 +1387,7 @@ class FailClosedMCPGate:
                 result = guarded_receipt.result
 
             execution_seal = _compute_execution_seal(
-                witness_key=self.witness_key,
+                key_provider=self.key_provider,
                 commitment_id=commitment.commitment_id,
                 commitment_seq=commitment.seq,
                 commitment_hash=commitment.commitment_hash,
@@ -1389,12 +1600,28 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail closed if a valid caller identity context is missing on tool calls",
     )
+    parser.add_argument(
+        "--kms-sign-cmd",
+        nargs="+",
+        default=None,
+        help="Optional external KMS/HSM command invoked with '--purpose <name>' and hex payload on stdin",
+    )
     args = parser.parse_args(argv)
 
     try:
         witness_key = bytes.fromhex(args.witness_key_hex.strip())
     except ValueError as exc:
         raise SystemExit(f"Invalid --witness-key-hex: {exc}") from exc
+
+    try:
+        base_provider = EnvKeyProvider(witness_key)
+        provider: KeyProvider = (
+            ExternalKMSKeyProvider(command=args.kms_sign_cmd, fallback_provider=base_provider)
+            if args.kms_sign_cmd
+            else base_provider
+        )
+    except KeyProviderError as exc:
+        raise SystemExit(f"Key provider initialization failed: {exc}") from exc
 
     gate = FailClosedMCPGate(
         repo_root=args.repo_root,
@@ -1407,6 +1634,7 @@ def main(argv: list[str] | None = None) -> int:
         policy_public_key_path=args.policy_public_key,
         require_policy_signature=args.require_policy_signature,
         require_caller_context=args.require_caller_context,
+        key_provider=provider,
     )
 
     for raw_line in sys.stdin:
