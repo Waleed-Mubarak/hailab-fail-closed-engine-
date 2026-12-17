@@ -5,7 +5,6 @@ from pathlib import Path
 from tools.mcp_fail_closed_gate import (
     FailClosedMCPGate,
     UnboundExecutionError,
-    _tool_check_service_status,
 )
 
 DEFAULT_TEST_WITNESS_KEY = bytes.fromhex(
@@ -25,41 +24,45 @@ class TestEnforcedGatewayRouting(unittest.TestCase):
             watermark_path=tmp_path / "watermark.json",
         )
 
-    def test_direct_invoke_gated_handler_without_grant_raises_unbound_error(self) -> None:
+    def test_direct_execute_bound_tool_without_commitment_raises_unbound_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gate = self._make_gate(Path(tmp))
             with self.assertRaises(UnboundExecutionError) as ctx:
-                gate._invoke_gated_handler(
+                gate._execute_bound_tool(
                     tool_name="check_service_status",
-                    handler=_tool_check_service_status,
-                    args={"service": "fail-closed-engine"},
+                    arguments={"service": "fail-closed-engine"},
+                    commitment=None,
                 )
-            self.assertEqual(ctx.exception.code, "FAIL_CLOSED_GATE_BYPASS_BLOCKED")
+            self.assertEqual(ctx.exception.code, "FAIL_CLOSED_MISSING_COMMITMENT")
 
-    def test_grant_is_single_use_and_cleared_after_execution(self) -> None:
+    def test_commitment_is_single_use_and_replay_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gate = self._make_gate(Path(tmp))
-            resp = gate.handle_rpc_message(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "check_service_status",
-                        "arguments": {"service": "fail-closed-engine"},
-                    },
-                }
+            assert gate.witness_ledger is not None
+
+            args = {"service": "fail-closed-engine"}
+            commitment = gate.witness_ledger.issue_commitment(
+                tool_name="check_service_status",
+                arguments=args,
+                policy_sha256=gate.policy_sha256,
+                session_calls=1,
             )
-            self.assertIn("result", resp)
-            self.assertIsNone(gate._active_execution_grant)
+
+            first = gate._execute_bound_tool(
+                tool_name="check_service_status",
+                arguments=args,
+                commitment=commitment,
+            )
+            self.assertEqual(first.get("state"), "ACTIVE_GUARDED")
+            self.assertIn(commitment.commitment_id, gate._consumed_commitment_ids)
 
             with self.assertRaises(UnboundExecutionError) as ctx:
-                gate._invoke_gated_handler(
+                gate._execute_bound_tool(
                     tool_name="check_service_status",
-                    handler=_tool_check_service_status,
-                    args={"service": "fail-closed-engine"},
+                    arguments=args,
+                    commitment=commitment,
                 )
-            self.assertEqual(ctx.exception.code, "FAIL_CLOSED_GATE_BYPASS_BLOCKED")
+            self.assertEqual(ctx.exception.code, "FAIL_CLOSED_COMMITMENT_ALREADY_CONSUMED")
 
     def test_external_witness_commitment_in_params_is_refused_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,7 +82,7 @@ class TestEnforcedGatewayRouting(unittest.TestCase):
             self.assertIn("error", resp)
             reasons = resp["error"]["data"]["reasons"]
             self.assertIn("FORBIDDEN_EXTERNAL_WITNESS_COMMITMENT_IN_PARAMS", reasons)
-            self.assertIsNone(gate._active_execution_grant)
+            self.assertEqual(len(gate._consumed_commitment_ids), 0)
 
 
 if __name__ == "__main__":
