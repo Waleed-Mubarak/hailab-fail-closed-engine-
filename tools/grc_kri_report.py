@@ -175,7 +175,6 @@ def analyze_ledger(ledger_path: Path) -> dict[str, Any]:
                     "FAIL_CLOSED_LOCK",
                     "PASSPORT_SIGNATURE_INVALID",
                     "ERR_BUNDLE_INVALID",
-                    "CHECK_FAILED:",
                 )
             )
             or (entry.get("ok") is False and "bundle_id" in entry)
