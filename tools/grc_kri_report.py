@@ -166,9 +166,19 @@ def analyze_ledger(ledger_path: Path) -> dict[str, Any]:
             if entry.get("human_approved") is True or status in {"ALLOW", "EXECUTED", "OK"}:
                 human_approval_granted += 1
 
-        if any(
-            token in reason or token in status
-            for token in ("TOOL_EXECUTION_ERROR", "CONTROL_FAILURE", "FAIL_CLOSED_LOCK")
+        if (
+            any(
+                token in reason or token in status
+                for token in (
+                    "TOOL_EXECUTION_ERROR",
+                    "CONTROL_FAILURE",
+                    "FAIL_CLOSED_LOCK",
+                    "PASSPORT_SIGNATURE_INVALID",
+                    "ERR_BUNDLE_INVALID",
+                    "CHECK_FAILED:",
+                )
+            )
+            or (entry.get("ok") is False and "bundle_id" in entry)
         ):
             control_failures += 1
 
