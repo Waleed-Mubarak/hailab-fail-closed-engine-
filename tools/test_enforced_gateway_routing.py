@@ -41,11 +41,12 @@ class TestEnforcedGatewayRouting(unittest.TestCase):
             assert gate.witness_ledger is not None
 
             args = {"service": "fail-closed-engine"}
+            expected_call_idx = gate.session_calls
             commitment = gate.witness_ledger.issue_commitment(
                 tool_name="check_service_status",
                 arguments=args,
                 policy_sha256=gate.policy_sha256,
-                session_calls=1,
+                session_calls=expected_call_idx,
             )
 
             first = gate._execute_bound_tool(
