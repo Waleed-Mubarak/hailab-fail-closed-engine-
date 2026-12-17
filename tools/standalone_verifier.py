@@ -49,6 +49,7 @@ def _compute_chained_seal_hash(rec: dict[str, Any], prev_seal_hash: str, seal_se
         "commitment_id": rec.get("commitment_id"),
         "commitment_seq": rec.get("commitment_seq"),
         "commitment_hash": rec.get("commitment_hash"),
+        "caller_context_sha256": rec.get("caller_context_sha256"),
         "tool_name": rec.get("tool_name"),
         "policy_sha256": rec.get("policy_sha256"),
         "session_calls": rec.get("session_calls"),
@@ -361,6 +362,7 @@ def _verify_execution_seals_jsonl(
             commitment_id = rec.get("commitment_id")
             commitment_seq = rec.get("commitment_seq")
             commitment_hash = rec.get("commitment_hash")
+            caller_context_sha256 = rec.get("caller_context_sha256")
             tool_name = rec.get("tool_name")
             policy_sha256 = rec.get("policy_sha256")
             session_calls = rec.get("session_calls")
@@ -382,6 +384,7 @@ def _verify_execution_seals_jsonl(
                         "commitment_id": commitment_id,
                         "commitment_seq": commitment_seq,
                         "commitment_hash": commitment_hash,
+                        "caller_context_sha256": caller_context_sha256,
                         "tool_name": tool_name,
                         "args_sha256": args_hash,
                         "policy_sha256": policy_sha256,
