@@ -56,7 +56,7 @@ class TestChainedExecutionSeals(unittest.TestCase):
         *,
         with_seals: bool = True,
         output_format: str = "json",
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, str]:
         argv = [
             str(self.passport_out),
             "--witness-key-hex",
@@ -74,7 +74,7 @@ class TestChainedExecutionSeals(unittest.TestCase):
         stderr_buf = io.StringIO()
         with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
             exit_code = standalone_verifier.main(argv)
-        return exit_code, stdout_buf.getvalue().strip()
+        return exit_code, stdout_buf.getvalue().strip(), stderr_buf.getvalue().strip()
 
     def _trigger_refusal_passport(self, gate: FailClosedMCPGate) -> None:
         resp = gate.handle_rpc_message(
@@ -139,16 +139,16 @@ class TestChainedExecutionSeals(unittest.TestCase):
         self.assertEqual(records[1]["seal_seq"], 1)
         self.assertEqual(records[1]["prev_seal_hash"], records[0]["seal_hash"])
 
-        exit_code, out = self._run_verifier(with_seals=True, output_format="json")
-        self.assertEqual(exit_code, 0)
+        exit_code, out, err = self._run_verifier(with_seals=True, output_format="json")
+        self.assertEqual(exit_code, 0, f"stdout={out}\nstderr={err}")
         report = json.loads(out)
         self.assertTrue(report["valid"])
         self.assertTrue(report["execution_seals_verification"]["valid"])
         self.assertTrue(report["execution_seals_verification"]["seal_chain_valid"])
         self.assertEqual(report["execution_seals_verification"]["seal_chain_entries"], 2)
 
-        exit_text, text_out = self._run_verifier(with_seals=True, output_format="text")
-        self.assertEqual(exit_text, 0)
+        exit_text, text_out, text_err = self._run_verifier(with_seals=True, output_format="text")
+        self.assertEqual(exit_text, 0, f"stdout={text_out}\nstderr={text_err}")
         self.assertIn("EXECUTION SEALS: PASS", text_out)
         self.assertIn("SEAL CHAIN     : PASS", text_out)
 
@@ -173,8 +173,8 @@ class TestChainedExecutionSeals(unittest.TestCase):
         self.assertEqual(len(records), 3)
         self._write_seal_lines([records[0], records[2]])
 
-        exit_code, out = self._run_verifier(with_seals=True, output_format="json")
-        self.assertEqual(exit_code, 2)
+        exit_code, out, err = self._run_verifier(with_seals=True, output_format="json")
+        self.assertEqual(exit_code, 2, f"stdout={out}\nstderr={err}")
         report = json.loads(out)
         self.assertFalse(report["valid"])
         self.assertFalse(report["execution_seals_verification"]["seal_chain_valid"])
@@ -201,8 +201,8 @@ class TestChainedExecutionSeals(unittest.TestCase):
         records = self._read_seal_lines()
         self._write_seal_lines([records[1], records[0]])
 
-        exit_code, out = self._run_verifier(with_seals=True, output_format="json")
-        self.assertEqual(exit_code, 2)
+        exit_code, out, err = self._run_verifier(with_seals=True, output_format="json")
+        self.assertEqual(exit_code, 2, f"stdout={out}\nstderr={err}")
         report = json.loads(out)
         self.assertFalse(report["valid"])
         self.assertFalse(report["execution_seals_verification"]["seal_chain_valid"])
@@ -229,8 +229,8 @@ class TestChainedExecutionSeals(unittest.TestCase):
         records[0]["seal_hash"] = "f" * 64
         self._write_seal_lines(records)
 
-        exit_code, out = self._run_verifier(with_seals=True, output_format="json")
-        self.assertEqual(exit_code, 2)
+        exit_code, out, err = self._run_verifier(with_seals=True, output_format="json")
+        self.assertEqual(exit_code, 2, f"stdout={out}\nstderr={err}")
         report = json.loads(out)
         self.assertFalse(report["valid"])
         self.assertFalse(report["execution_seals_verification"]["seal_chain_valid"])
@@ -253,11 +253,15 @@ class TestChainedExecutionSeals(unittest.TestCase):
         self._trigger_refusal_passport(gate)
 
         records = self._read_seal_lines()
-        legacy_rec = {k: v for k, v in records[0].items() if k not in {"seal_seq", "prev_seal_hash", "seal_hash"}}
+        legacy_rec = {
+            k: v
+            for k, v in records[0].items()
+            if k not in {"seal_seq", "prev_seal_hash", "seal_hash"}
+        }
         self._write_seal_lines([legacy_rec])
 
-        exit_code, out = self._run_verifier(with_seals=True, output_format="json")
-        self.assertEqual(exit_code, 0)
+        exit_code, out, err = self._run_verifier(with_seals=True, output_format="json")
+        self.assertEqual(exit_code, 0, f"stdout={out}\nstderr={err}")
         report = json.loads(out)
         self.assertTrue(report["valid"])
         self.assertTrue(report["execution_seals_verification"]["valid"])
