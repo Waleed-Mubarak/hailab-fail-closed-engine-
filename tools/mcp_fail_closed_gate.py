@@ -1240,11 +1240,12 @@ class FailClosedMCPGate:
                 },
             }
 
-        passport_key = (
-            self.key_provider.get_key("passport")
-            if self.key_provider is not None
-            else self.witness_key
+        explicit_passport_key = (
+            self.key_provider._purpose_keys.get("passport")
+            if isinstance(self.key_provider, StaticKeyProvider)
+            else None
         )
+        passport_key = explicit_passport_key or self.witness_key
         passport_doc = build_forensic_passport(
             repo_root=self.repo_root,
             ephemeral_payload={"records": self.ledger.records},
