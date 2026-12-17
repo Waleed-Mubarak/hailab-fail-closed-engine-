@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -13,9 +14,17 @@ DEFAULT_WITNESS_HEX = (
 
 
 def _run_cli(args: list[str], cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    existing_py_path = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{REPO_ROOT}{os.pathsep}{existing_py_path}"
+        if existing_py_path
+        else str(REPO_ROOT)
+    )
     return subprocess.run(
         [sys.executable, *args],
         cwd=str(cwd),
+        env=env,
         capture_output=True,
         text=True,
     )
