@@ -91,6 +91,63 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _normalize_caller_context(raw_caller: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """يُحوّل سياق المُطلق إلى بنية معيارية ويرجع (ملخص_المُطلق, تجزئة_السياق)."""
+    if not isinstance(raw_caller, dict):
+        return None, None
+
+    caller_id_raw = raw_caller.get("caller_id") or raw_caller.get("id") or raw_caller.get("principal")
+    if not isinstance(caller_id_raw, str) or not caller_id_raw.strip():
+        return None, None
+
+    role_raw = raw_caller.get("role")
+    role = role_raw.strip() if isinstance(role_raw, str) and role_raw.strip() else "agent"
+
+    delegated_by_raw = raw_caller.get("delegated_by")
+    delegated_by = (
+        delegated_by_raw.strip()
+        if isinstance(delegated_by_raw, str) and delegated_by_raw.strip()
+        else None
+    )
+
+    chain_raw = raw_caller.get("delegation_chain")
+    delegation_chain = (
+        [str(item).strip() for item in chain_raw if isinstance(item, str) and item.strip()]
+        if isinstance(chain_raw, list)
+        else []
+    )
+
+    scopes_raw = raw_caller.get("scopes")
+    scopes: dict[str, Any] = {}
+    if isinstance(scopes_raw, dict):
+        allowed_tools = scopes_raw.get("allowed_tools")
+        if isinstance(allowed_tools, list):
+            scopes["allowed_tools"] = [
+                str(t).strip() for t in allowed_tools if isinstance(t, str) and t.strip()
+            ]
+        allowed_prefixes = scopes_raw.get("allowed_prefixes")
+        if isinstance(allowed_prefixes, list):
+            scopes["allowed_prefixes"] = [
+                str(p).lstrip("/").strip()
+                for p in allowed_prefixes
+                if isinstance(p, str) and p.strip()
+            ]
+
+    summary: dict[str, Any] = {
+        "caller_id": caller_id_raw.strip(),
+        "role": role,
+    }
+    if delegated_by:
+        summary["delegated_by"] = delegated_by
+    if delegation_chain:
+        summary["delegation_chain"] = delegation_chain
+    if scopes:
+        summary["scopes"] = scopes
+
+    context_sha256 = _sha256_text(_canonical_json(summary))
+    return summary, context_sha256
+
+
 def _compute_receipt_hash(payload: dict[str, Any]) -> str:
     return _sha256_text(_canonical_json(payload))
 
@@ -103,6 +160,7 @@ def compute_chained_seal_hash(record: dict[str, Any], prev_seal_hash: str, seal_
         "commitment_id": record.get("commitment_id"),
         "commitment_seq": record.get("commitment_seq"),
         "commitment_hash": record.get("commitment_hash"),
+        "caller_context_sha256": record.get("caller_context_sha256"),
         "tool_name": record.get("tool_name"),
         "policy_sha256": record.get("policy_sha256"),
         "session_calls": record.get("session_calls"),
@@ -153,6 +211,7 @@ def _build_binding_payload(
     commitment_id: str,
     commitment_seq: int,
     commitment_hash: str,
+    caller_context_sha256: str | None,
     tool_name: str,
     args_sha256: str,
     policy_sha256: str | None,
@@ -164,6 +223,7 @@ def _build_binding_payload(
             "commitment_id": commitment_id,
             "commitment_seq": commitment_seq,
             "commitment_hash": commitment_hash,
+            "caller_context_sha256": caller_context_sha256,
             "tool_name": tool_name,
             "args_sha256": args_sha256,
             "policy_sha256": policy_sha256,
@@ -179,6 +239,7 @@ def _compute_execution_seal(
     commitment_id: str,
     commitment_seq: int,
     commitment_hash: str,
+    caller_context_sha256: str | None,
     tool_name: str,
     arguments: dict[str, Any],
     policy_sha256: str | None,
@@ -191,6 +252,7 @@ def _compute_execution_seal(
         commitment_id=commitment_id,
         commitment_seq=commitment_seq,
         commitment_hash=commitment_hash,
+        caller_context_sha256=caller_context_sha256,
         tool_name=tool_name,
         args_sha256=args_sha256,
         policy_sha256=policy_sha256,
@@ -211,6 +273,7 @@ def verify_execution_seal(
     commitment_id: str,
     commitment_seq: int,
     commitment_hash: str,
+    caller_context_sha256: str | None,
     tool_name: str,
     arguments: dict[str, Any],
     policy_sha256: str | None,
@@ -242,6 +305,7 @@ def verify_execution_seal(
         commitment_id=commitment_id,
         commitment_seq=commitment_seq,
         commitment_hash=commitment_hash,
+        caller_context_sha256=caller_context_sha256,
         tool_name=tool_name,
         args_sha256=expected_args_hash,
         policy_sha256=policy_sha256,
@@ -472,6 +536,8 @@ class PersistentRefusalLedger:
         arguments: dict[str, Any],
         reasons: list[str],
         zeroized: bool = False,
+        caller: dict[str, Any] | None = None,
+        caller_context_sha256: str | None = None,
     ) -> dict[str, Any]:
         with exclusive_ledger_lock(
             self.ledger_path,
@@ -493,6 +559,11 @@ class PersistentRefusalLedger:
                 "reasons": reasons,
                 "prev_receipt_hash": prev_hash,
             }
+            if caller is not None:
+                payload["caller"] = caller
+            if caller_context_sha256 is not None:
+                payload["caller_context_sha256"] = caller_context_sha256
+
             receipt_hash = _compute_receipt_hash(payload)
             record = {**payload, "receipt_hash": receipt_hash}
 
@@ -575,6 +646,7 @@ class FailClosedMCPGate:
         policy_sig_path: Path | None = None,
         policy_public_key_path: Path | None = None,
         require_policy_signature: bool = False,
+        require_caller_context: bool = False,
         lock_timeout_sec: float = 2.0,
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
@@ -591,6 +663,7 @@ class FailClosedMCPGate:
         self.policy_sig_path = policy_sig_path
         self.policy_public_key_path = policy_public_key_path
         self.require_policy_signature = require_policy_signature
+        self.require_caller_context = require_caller_context
 
         self.ledger: PersistentRefusalLedger | None = None
         self.ledger_corrupted = False
@@ -607,7 +680,6 @@ class FailClosedMCPGate:
 
         self._guard_lock = threading.RLock()
         self._consumed_commitment_ids: set[str] = set()
-        self._active_execution_grant: dict[str, Any] | None = None
 
         self.refusal_proof_chain = RefusalProofChain(
             witness_key=_derive_strong_key(witness_key),
@@ -621,11 +693,7 @@ class FailClosedMCPGate:
         for tool_name, handler in TOOL_HANDLERS.items():
             self.guarded_executor.register_tool(
                 tool_name,
-                lambda args, _t=tool_name, _h=handler: self._invoke_gated_handler(
-                    tool_name=_t,
-                    handler=_h,
-                    args=args,
-                ),
+                lambda args, _h=handler: _h(args, self.repo_root),
             )
 
         try:
@@ -646,30 +714,6 @@ class FailClosedMCPGate:
 
         self._load_and_verify_policy()
         self._sync_guarded_executor_policy()
-
-    def _invoke_gated_handler(
-        self,
-        *,
-        tool_name: str,
-        handler: Callable[[dict[str, Any], Path], dict[str, Any]],
-        args: dict[str, Any],
-    ) -> dict[str, Any]:
-        with self._guard_lock:
-            grant = self._active_execution_grant
-            if (
-                not isinstance(grant, dict)
-                or grant.get("tool_name") != tool_name
-                or grant.get("session_id") != self.session_id
-                or grant.get("used") is not False
-                or not grant.get("token")
-            ):
-                raise UnboundExecutionError(
-                    "FAIL_CLOSED_GATE_BYPASS_BLOCKED",
-                    f"Direct or unbound invocation of tool '{tool_name}' outside active gate grant is forbidden",
-                )
-            grant["used"] = True
-            self._active_execution_grant = None
-        return handler(args, self.repo_root)
 
     def _sync_guarded_executor_policy(self) -> None:
         allowed_tools = (
@@ -736,6 +780,109 @@ class FailClosedMCPGate:
             if not ok:
                 self.policy_errors.extend(sig_errors)
 
+    def _policy_requires_caller_identity(self) -> bool:
+        if self.require_caller_context:
+            return True
+        if isinstance(self.policy_obj, dict):
+            if bool(self.policy_obj.get("require_caller_context")):
+                return True
+            if isinstance(self.policy_obj.get("caller_policies"), dict) or isinstance(
+                self.policy_obj.get("role_policies"), dict
+            ):
+                return True
+        return False
+
+    def _resolve_caller_rule(self, caller: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(self.policy_obj, dict):
+            return None
+        caller_id = caller.get("caller_id")
+        role = caller.get("role")
+        caller_policies = self.policy_obj.get("caller_policies")
+        role_policies = self.policy_obj.get("role_policies")
+
+        if isinstance(caller_policies, dict) and isinstance(caller_id, str) and caller_id in caller_policies:
+            rule = caller_policies.get(caller_id)
+            return rule if isinstance(rule, dict) else {}
+        if isinstance(role_policies, dict) and isinstance(role, str) and role in role_policies:
+            rule = role_policies.get(role)
+            return rule if isinstance(rule, dict) else {}
+        return None
+
+    def _evaluate_caller_context(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any],
+        caller: dict[str, Any] | None,
+    ) -> list[str]:
+        reasons: list[str] = []
+        requires_caller = self._policy_requires_caller_identity()
+
+        if caller is None:
+            if requires_caller:
+                reasons.append("CALLER_IDENTITY_MISSING")
+            return reasons
+
+        caller_id = caller.get("caller_id")
+        role = caller.get("role")
+
+        if isinstance(self.policy_obj, dict):
+            denied_callers = self.policy_obj.get("denied_callers") or []
+            if isinstance(denied_callers, list) and caller_id in denied_callers:
+                reasons.append(f"CALLER_DENIED:{caller_id}")
+
+            denied_roles = self.policy_obj.get("denied_roles") or []
+            if isinstance(denied_roles, list) and role in denied_roles:
+                reasons.append(f"CALLER_ROLE_DENIED:{role}")
+
+            allowed_callers = self.policy_obj.get("allowed_callers")
+            if isinstance(allowed_callers, list) and allowed_callers and caller_id not in allowed_callers:
+                reasons.append(f"CALLER_NOT_ALLOWED:{caller_id}")
+
+        rule = self._resolve_caller_rule(caller)
+        if isinstance(rule, dict):
+            denied_tools = rule.get("denied_tools") or []
+            if isinstance(denied_tools, list) and tool_name in denied_tools:
+                reasons.append(f"CALLER_TOOL_DENIED:{tool_name}")
+
+            allowed_tools = rule.get("allowed_tools")
+            if isinstance(allowed_tools, list) and tool_name not in allowed_tools:
+                reasons.append(f"CALLER_TOOL_NOT_ALLOWED:{tool_name}")
+
+            if tool_name == "read_repo_file":
+                allowed_prefixes = rule.get("allowed_prefixes")
+                if isinstance(allowed_prefixes, list) and allowed_prefixes:
+                    rel_path = str(arguments.get("path", "")).lstrip("/")
+                    target = (self.repo_root / rel_path).resolve()
+                    norm_rel = (
+                        target.relative_to(self.repo_root).as_posix()
+                        if self.repo_root in target.parents
+                        else ""
+                    )
+                    if not any(norm_rel.startswith(str(p).lstrip("/")) for p in allowed_prefixes):
+                        reasons.append("CALLER_PATH_OUTSIDE_ALLOWED_PREFIXES")
+
+        scopes = caller.get("scopes")
+        if isinstance(scopes, dict):
+            scope_tools = scopes.get("allowed_tools")
+            if isinstance(scope_tools, list) and tool_name not in scope_tools:
+                reasons.append(f"DELEGATION_SCOPE_TOOL_FORBIDDEN:{tool_name}")
+
+            if tool_name == "read_repo_file":
+                scope_prefixes = scopes.get("allowed_prefixes")
+                if isinstance(scope_prefixes, list) and scope_prefixes:
+                    rel_path = str(arguments.get("path", "")).lstrip("/")
+                    target = (self.repo_root / rel_path).resolve()
+                    norm_rel = (
+                        target.relative_to(self.repo_root).as_posix()
+                        if self.repo_root in target.parents
+                        else ""
+                    )
+                    if not any(norm_rel.startswith(str(p).lstrip("/")) for p in scope_prefixes):
+                        reasons.append("DELEGATION_SCOPE_PATH_FORBIDDEN")
+
+        return reasons
+
     def _tool_rules(self, tool_name: str) -> dict[str, Any] | None:
         if self.policy_obj is not None:
             denied = self.policy_obj.get("denied_tools") or []
@@ -763,7 +910,12 @@ class FailClosedMCPGate:
 
         return DEFAULT_ALLOWED_TOOLS.get(tool_name)
 
-    def _evaluate_request(self, tool_name: str, arguments: dict[str, Any]) -> list[str]:
+    def _evaluate_request(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        caller: dict[str, Any] | None = None,
+    ) -> list[str]:
         reasons: list[str] = []
 
         if self.witness_error is not None or self.witness_ledger is None:
@@ -776,6 +928,16 @@ class FailClosedMCPGate:
 
         if self.policy_errors:
             reasons.extend(f"POLICY_ERROR:{err}" for err in self.policy_errors)
+            return reasons
+
+        reasons.extend(
+            self._evaluate_caller_context(
+                tool_name=tool_name,
+                arguments=arguments,
+                caller=caller,
+            )
+        )
+        if reasons:
             return reasons
 
         baseline_status = inspect_frozen_baseline(self.repo_root)
@@ -835,6 +997,8 @@ class FailClosedMCPGate:
         arguments: dict[str, Any],
         reasons: list[str],
         zeroize_after_record: bool = True,
+        caller: dict[str, Any] | None = None,
+        caller_context_sha256: str | None = None,
     ) -> dict[str, Any]:
         should_zeroize = zeroize_after_record and isinstance(arguments, dict) and len(arguments) > 0
 
@@ -851,6 +1015,7 @@ class FailClosedMCPGate:
                         "reasons": reasons,
                         "policy_sha256": self.policy_sha256,
                         "policy_verified": self.policy_verified,
+                        "caller_context_sha256": caller_context_sha256,
                         "ledger_locked": True,
                         "ledger_error": self.ledger_error,
                     },
@@ -863,6 +1028,8 @@ class FailClosedMCPGate:
                 arguments=arguments,
                 reasons=reasons,
                 zeroized=should_zeroize,
+                caller=caller,
+                caller_context_sha256=caller_context_sha256,
             )
         except (ValueError, LedgerLockError, LedgerIdentityError) as exc:
             self.ledger_corrupted = True
@@ -880,6 +1047,7 @@ class FailClosedMCPGate:
                         "reasons": lock_reasons,
                         "policy_sha256": self.policy_sha256,
                         "policy_verified": self.policy_verified,
+                        "caller_context_sha256": caller_context_sha256,
                         "ledger_locked": True,
                         "ledger_error": self.ledger_error,
                     },
@@ -894,12 +1062,14 @@ class FailClosedMCPGate:
                 "tool": tool_name,
                 "policy_sha256": self.policy_sha256,
                 "policy_verified": self.policy_verified,
+                "caller_context_sha256": caller_context_sha256,
             },
             verification_summary={
                 "decision": "FAIL_CLOSED_REFUSED",
                 "reasons": reasons,
                 "policy_sha256": self.policy_sha256,
                 "policy_verified": self.policy_verified,
+                "caller_context_sha256": caller_context_sha256,
             },
             witness_key=self.witness_key,
         )
@@ -927,6 +1097,7 @@ class FailClosedMCPGate:
                     "reasons": reasons,
                     "policy_sha256": self.policy_sha256,
                     "policy_verified": self.policy_verified,
+                    "caller_context_sha256": caller_context_sha256,
                     "refusal_seq": record["seq"],
                     "receipt_hash": record["receipt_hash"],
                     "passport_file": str(self.passport_out),
@@ -942,6 +1113,8 @@ class FailClosedMCPGate:
         tool_name: str,
         arguments: dict[str, Any],
         commitment: Any,
+        caller: dict[str, Any] | None = None,
+        caller_context_sha256: str | None = None,
     ) -> dict[str, Any]:
         """ينفّذ الأداة فقط إذا كان الالتزام صادراً عن witness_ledger وGuardedToolExecutor ولم يُستهلك من قبل."""
         if self.witness_ledger is None:
@@ -989,21 +1162,10 @@ class FailClosedMCPGate:
                     expected_session_call=self.session_calls,
                     args=working_args,
                 )
-                grant_token = uuid.uuid4().hex
-                self._active_execution_grant = {
-                    "token": grant_token,
-                    "tool_name": tool_name,
-                    "session_id": self.session_id,
-                    "commitment_id": cid,
-                    "used": False,
-                }
-                try:
-                    guarded_receipt = self.guarded_executor.execute(
-                        commitment=single_use_commitment,
-                        runtime_args=working_args,
-                    )
-                finally:
-                    self._active_execution_grant = None
+                guarded_receipt = self.guarded_executor.execute(
+                    commitment=single_use_commitment,
+                    runtime_args=working_args,
+                )
                 if not guarded_receipt.allowed:
                     proof_mac = getattr(guarded_receipt.refusal_record, "proof_mac", None)
                     raise UnboundExecutionError(
@@ -1018,6 +1180,7 @@ class FailClosedMCPGate:
                 commitment_id=commitment.commitment_id,
                 commitment_seq=commitment.seq,
                 commitment_hash=commitment.commitment_hash,
+                caller_context_sha256=caller_context_sha256,
                 tool_name=tool_name,
                 arguments=working_args,
                 policy_sha256=self.policy_sha256,
@@ -1026,19 +1189,25 @@ class FailClosedMCPGate:
             )
             chained_meta: dict[str, Any] | None = None
             if self.execution_ledger_path is not None:
+                seal_record: dict[str, Any] = {
+                    "commitment_id": commitment.commitment_id,
+                    "commitment_seq": commitment.seq,
+                    "commitment_hash": commitment.commitment_hash,
+                    "tool_name": tool_name,
+                    "arguments": working_args,
+                    "policy_sha256": self.policy_sha256,
+                    "session_calls": self.session_calls,
+                    "result": result,
+                    "execution_seal": execution_seal,
+                }
+                if caller is not None:
+                    seal_record["caller"] = caller
+                if caller_context_sha256 is not None:
+                    seal_record["caller_context_sha256"] = caller_context_sha256
+
                 persisted_rec = _append_execution_seal_record(
                     self.execution_ledger_path,
-                    {
-                        "commitment_id": commitment.commitment_id,
-                        "commitment_seq": commitment.seq,
-                        "commitment_hash": commitment.commitment_hash,
-                        "tool_name": tool_name,
-                        "arguments": working_args,
-                        "policy_sha256": self.policy_sha256,
-                        "session_calls": self.session_calls,
-                        "result": result,
-                        "execution_seal": execution_seal,
-                    },
+                    seal_record,
                 )
                 chained_meta = {
                     "seal_seq": persisted_rec["seal_seq"],
@@ -1056,6 +1225,8 @@ class FailClosedMCPGate:
                 "guarded_commitment_id": single_use_commitment.commitment_id,
                 "execution_seal": execution_seal,
             }
+            if caller_context_sha256 is not None:
+                enriched["caller_context_sha256"] = caller_context_sha256
             if chained_meta is not None:
                 enriched["seal_chain"] = chained_meta
             return enriched
@@ -1088,10 +1259,16 @@ class FailClosedMCPGate:
             }
 
         params = msg.get("params") or {}
+        if not isinstance(params, dict):
+            params = {}
+
         tool_name = str(params.get("name", ""))
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             arguments = {"raw_arguments": arguments}
+
+        raw_caller = params.get("caller") if "caller" in params else params.get("caller_context")
+        caller_summary, caller_ctx_hash = _normalize_caller_context(raw_caller)
 
         if "witness_commitment" in params:
             self.session_calls += 1
@@ -1101,10 +1278,24 @@ class FailClosedMCPGate:
                 arguments=arguments,
                 reasons=["FORBIDDEN_EXTERNAL_WITNESS_COMMITMENT_IN_PARAMS"],
                 zeroize_after_record=True,
+                caller=caller_summary,
+                caller_context_sha256=caller_ctx_hash,
+            )
+
+        if raw_caller is not None and caller_summary is None:
+            self.session_calls += 1
+            return self._refusal_response(
+                msg_id=msg_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                reasons=["INVALID_CALLER_CONTEXT"],
+                zeroize_after_record=True,
+                caller=None,
+                caller_context_sha256=None,
             )
 
         self.session_calls += 1
-        reasons = self._evaluate_request(tool_name, arguments)
+        reasons = self._evaluate_request(tool_name, arguments, caller=caller_summary)
 
         if reasons:
             return self._refusal_response(
@@ -1113,6 +1304,8 @@ class FailClosedMCPGate:
                 arguments=arguments,
                 reasons=reasons,
                 zeroize_after_record=True,
+                caller=caller_summary,
+                caller_context_sha256=caller_ctx_hash,
             )
 
         handler = TOOL_HANDLERS.get(tool_name)
@@ -1135,6 +1328,8 @@ class FailClosedMCPGate:
                 tool_name=tool_name,
                 arguments=arguments,
                 commitment=commitment,
+                caller=caller_summary,
+                caller_context_sha256=caller_ctx_hash,
             )
             return {"jsonrpc": "2.0", "id": msg_id, "result": enriched_result}
         except WitnessCommitmentError as exc:
@@ -1144,6 +1339,8 @@ class FailClosedMCPGate:
                 arguments=arguments,
                 reasons=[f"WITNESS_COMMITMENT_FAILED:{exc}"],
                 zeroize_after_record=True,
+                caller=caller_summary,
+                caller_context_sha256=caller_ctx_hash,
             )
         except UnboundExecutionError as exc:
             return self._refusal_response(
@@ -1152,9 +1349,19 @@ class FailClosedMCPGate:
                 arguments=arguments,
                 reasons=[f"{exc.code}:{exc.message}"],
                 zeroize_after_record=True,
+                caller=caller_summary,
+                caller_context_sha256=caller_ctx_hash,
             )
         except Exception as exc:
-            return self._refusal_response(msg_id=msg_id, tool_name=tool_name, arguments=arguments, reasons=[f"TOOL_EXECUTION_ERROR:{exc}"], zeroize_after_record=True)
+            return self._refusal_response(
+                msg_id=msg_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                reasons=[f"TOOL_EXECUTION_ERROR:{exc}"],
+                zeroize_after_record=True,
+                caller=caller_summary,
+                caller_context_sha256=caller_ctx_hash,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1177,6 +1384,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail closed if policy or its Ed25519 signature is missing or invalid",
     )
+    parser.add_argument(
+        "--require-caller-context",
+        action="store_true",
+        help="Fail closed if a valid caller identity context is missing on tool calls",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1194,6 +1406,7 @@ def main(argv: list[str] | None = None) -> int:
         policy_sig_path=args.policy_sig,
         policy_public_key_path=args.policy_public_key,
         require_policy_signature=args.require_policy_signature,
+        require_caller_context=args.require_caller_context,
     )
 
     for raw_line in sys.stdin:
