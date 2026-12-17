@@ -313,6 +313,11 @@ def _verify_execution_seals_jsonl(
     expected_prev_seal_hash = GENESIS_SEAL_HASH
     chained_entries = 0
     chain_head_hash: str | None = None
+    seal_key = (
+        hashlib.sha256(b"hailab-key-isolation:seal:" + witness_key).digest()
+        if witness_key is not None
+        else None
+    )
 
     for idx, line in enumerate(lines):
         line_no = idx + 1
@@ -355,7 +360,7 @@ def _verify_execution_seals_jsonl(
                 errors.append(f"EXECUTION_SEAL_RESULT_MISMATCH_LINE_{line_no}")
                 continue
 
-        if witness_key is None:
+        if witness_key is None or seal_key is None:
             if not allow_partial_audit:
                 errors.append(f"MISSING_WITNESS_KEY_FOR_SEAL_LINE_{line_no}")
         else:
@@ -392,7 +397,7 @@ def _verify_execution_seals_jsonl(
                         "result_sha256": result_hash,
                     }
                 )
-                expected_hmac = hmac.new(witness_key, binding_bytes, hashlib.sha256).hexdigest()
+                expected_hmac = hmac.new(seal_key, binding_bytes, hashlib.sha256).hexdigest()
                 if not hmac.compare_digest(seal_hmac, expected_hmac):
                     errors.append(f"EXECUTION_SEAL_HMAC_MISMATCH_LINE_{line_no}")
                 else:
