@@ -105,7 +105,7 @@ class TestCompoundTamperProver(unittest.TestCase):
             extract_dir = tmp_path / "unpacked"
             extract_dir.mkdir()
             with tarfile.open(bundle_path, "r:gz") as tf:
-                tf.extractall(extract_dir, filter="data")
+                tf.extractall(extract_dir)
 
             candidates = [
                 p for p in sorted(extract_dir.rglob("*")) if p.is_file() and p.stat().st_size > 0
