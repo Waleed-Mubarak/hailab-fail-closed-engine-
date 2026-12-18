@@ -173,6 +173,29 @@ def _prepare_workspace(
     return (tmp_repo, repo_root, prep_meta)
 
 
+def _build_gate_instance(
+    *,
+    repo_root: Path,
+    ledger_path: Path,
+    passport_path: Path,
+    execution_ledger_path: Path,
+    watermark_path: Path,
+    direct_race: bool,
+) -> tuple[FailClosedMCPGate, ThreadSafeGateHarness | DirectGateInvoker]:
+    gate = FailClosedMCPGate(
+        repo_root=repo_root,
+        ledger_path=ledger_path,
+        passport_out=passport_path,
+        witness_key=BENCHMARK_WITNESS_KEY,
+        execution_ledger_path=execution_ledger_path,
+        watermark_path=watermark_path,
+    )
+    invoker: ThreadSafeGateHarness | DirectGateInvoker = (
+        DirectGateInvoker(gate) if direct_race else ThreadSafeGateHarness(gate)
+    )
+    return gate, invoker
+
+
 class ThreadSafeGateHarness:
     """Wraps FailClosedMCPGate with a lock for serialized client-side sequencing."""
 
@@ -444,6 +467,13 @@ def _run_mode(
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    contest_dir = out_dir / "contention_probe"
+    contest_dir.mkdir(parents=True, exist_ok=True)
+    contest_refusal_ledger = contest_dir / "refusal_ledger.jsonl"
+    contest_execution_ledger = contest_dir / "execution_seals.jsonl"
+    contest_passport_path = contest_dir / "passport.json"
+    contest_watermark_path = contest_dir / "watermark.json"
+
     refusal_ledger = out_dir / "refusal_ledger.jsonl"
     execution_ledger = out_dir / "execution_seals.jsonl"
     passport_path = out_dir / "passport.json"
@@ -456,19 +486,17 @@ def _run_mode(
     )
     try:
         with _baseline_check_scope(skip_baseline_check):
-            gate = FailClosedMCPGate(
+            # 1) Barrier-synchronized contention diagnostic rounds on an isolated gate instance
+            # so UNEXPECTED_SESSION_CALL_COUNT / session drift does not pollute mixed workload state.
+            _, contest_invoker = _build_gate_instance(
                 repo_root=repo_root,
-                ledger_path=refusal_ledger,
-                passport_out=passport_path,
-                witness_key=BENCHMARK_WITNESS_KEY,
-                execution_ledger_path=execution_ledger,
-                watermark_path=watermark_path,
-            )
-            invoker: ThreadSafeGateHarness | DirectGateInvoker = (
-                DirectGateInvoker(gate) if direct_race else ThreadSafeGateHarness(gate)
+                ledger_path=contest_refusal_ledger,
+                passport_path=contest_passport_path,
+                execution_ledger_path=contest_execution_ledger,
+                watermark_path=contest_watermark_path,
+                direct_race=direct_race,
             )
 
-            # 1) Barrier-synchronized contention diagnostic rounds (non-enforced contract)
             contest_rounds = max(1, min(10, total // 100))
             contest_results: list[dict[str, Any]] = []
             contest_start = time.perf_counter()
@@ -479,7 +507,7 @@ def _run_mode(
                     futures = [
                         pool.submit(
                             run_single_case,
-                            invoker,
+                            contest_invoker,
                             round_idx * contenders + i,
                             "contention_probe",
                             contest_id,
@@ -498,7 +526,16 @@ def _run_mode(
                 if r["allowed"]:
                     winners_per_round[key] += 1
 
-            # 2) Mixed high-volume adversarial + valid workload
+            # 2) Mixed high-volume adversarial + valid workload on a fresh gate instance
+            _, invoker = _build_gate_instance(
+                repo_root=repo_root,
+                ledger_path=refusal_ledger,
+                passport_path=passport_path,
+                execution_ledger_path=execution_ledger,
+                watermark_path=watermark_path,
+                direct_race=direct_race,
+            )
+
             replay_buckets = max(1, total // 40)
             workloads: list[tuple[int, str, str]] = []
             for i in range(total):
@@ -555,7 +592,8 @@ def _run_mode(
         warnings.append("BASELINE_CHECK_BYPASSED: inspect_frozen_baseline was monkeypatched for this run")
     if len(valid_lat) == 0:
         warnings.append(
-            "ZERO_VALID_ALLOWED: all valid requests were refused (likely FROZEN_BASELINE_DRIFT in workspace)"
+            "ZERO_VALID_ALLOWED: all valid requests were refused "
+            "(check UNEXPECTED_SESSION_CALL_COUNT / session drift or FROZEN_BASELINE_DRIFT in workspace)"
         )
 
     artifacts_sha256 = {
@@ -583,6 +621,7 @@ def _run_mode(
         "throughput_req_per_sec": round(total / max(total_sec, 1e-6), 2),
         "unexpected_exceptions": unexpected_exceptions,
         "contention_diagnostics": {
+            "isolated_gate": True,
             "contract_enforced": False,
             "note": "FailClosedMCPGate does not enforce params.idempotency_key single-winner semantics",
             "rounds": contest_rounds,
@@ -651,6 +690,14 @@ def _run_mode(
         )
         summary["impossible_state_reader"] = json.loads(isr_proc.stdout)
         summary["tamper_probe"] = _run_tamper_probe(execution_ledger, isr_script, env)
+    else:
+        summary["tamper_probe"] = {
+            "checked": False,
+            "passed": False,
+            "expected_verdict": "IMPOSSIBLE_CONTRADICTION",
+            "matches_expected_verdict": False,
+            "reason": "missing_execution_ledger" if not execution_ledger.exists() else "missing_reader",
+        }
 
     return summary
 
