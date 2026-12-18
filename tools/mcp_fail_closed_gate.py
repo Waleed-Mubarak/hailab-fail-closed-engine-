@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -72,6 +73,9 @@ class KeyProvider:
     def get_key(self, purpose: str) -> bytes:
         raise NotImplementedError
 
+    def get_passport_key(self) -> bytes:
+        return self.get_key("passport")
+
     def compute_hmac_sha256(self, purpose: str, payload: bytes) -> str:
         key = self.get_key(purpose)
         return hmac.new(key, payload, hashlib.sha256).hexdigest()
@@ -101,6 +105,11 @@ class StaticKeyProvider(KeyProvider):
             return self._root_key
         domain_tag = f"hailab-key-isolation:{purpose}:".encode("utf-8")
         return hashlib.sha256(domain_tag + self._root_key).digest()
+
+    def get_passport_key(self) -> bytes:
+        if "passport" in self._purpose_keys:
+            return self._purpose_keys["passport"]
+        return self._root_key
 
 
 class EnvKeyProvider(StaticKeyProvider):
@@ -154,6 +163,11 @@ class ExternalKMSKeyProvider(KeyProvider):
         if self._fallback is not None:
             return self._fallback.get_key(purpose)
         raise KeyProviderError(f"RAW_KEY_UNAVAILABLE_IN_EXTERNAL_KMS:{purpose}")
+
+    def get_passport_key(self) -> bytes:
+        if self._fallback is not None:
+            return self._fallback.get_passport_key()
+        raise KeyProviderError("RAW_PASSPORT_KEY_UNAVAILABLE_IN_EXTERNAL_KMS")
 
     def compute_hmac_sha256(self, purpose: str, payload: bytes) -> str:
         try:
@@ -772,6 +786,7 @@ class FailClosedMCPGate:
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
         session_id: str | None = None,
+        baseline_cache_ttl_sec: float = 0.25,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.ledger_path = Path(ledger_path)
@@ -786,6 +801,7 @@ class FailClosedMCPGate:
         self.policy_public_key_path = policy_public_key_path
         self.require_policy_signature = require_policy_signature
         self.require_caller_context = require_caller_context
+        self.baseline_cache_ttl_sec = max(0.0, float(baseline_cache_ttl_sec))
 
         self.ledger: PersistentRefusalLedger | None = None
         self.ledger_corrupted = False
@@ -803,10 +819,13 @@ class FailClosedMCPGate:
         self.policy_verified = False
         self.policy_errors: list[str] = []
         self.session_calls = 0
+        self.bound_execution_calls = 0
 
         self._guard_lock = threading.RLock()
+        self._passport_lock = threading.Lock()
         self._consumed_commitment_ids: set[str] = set()
         self._active_execution_grant: dict[str, Any] | None = None
+        self._baseline_cache: tuple[float, dict[str, Any]] | None = None
 
         self._validate_ledger_path_isolation()
 
@@ -856,6 +875,20 @@ class FailClosedMCPGate:
 
         self._load_and_verify_policy()
         self._sync_guarded_executor_policy()
+
+    def _inspect_baseline_cached(self) -> dict[str, Any]:
+        if self.baseline_cache_ttl_sec <= 0.0:
+            return inspect_frozen_baseline(self.repo_root)
+        now = time.monotonic()
+        with self._guard_lock:
+            if self._baseline_cache is not None:
+                cached_at, cached_status = self._baseline_cache
+                if (now - cached_at) < self.baseline_cache_ttl_sec:
+                    return cached_status
+        status = inspect_frozen_baseline(self.repo_root)
+        with self._guard_lock:
+            self._baseline_cache = (now, status)
+        return status
 
     def _validate_ledger_path_isolation(self) -> None:
         resolved_refusal = self.ledger_path.resolve()
@@ -1126,7 +1159,7 @@ class FailClosedMCPGate:
         if reasons:
             return reasons
 
-        baseline_status = inspect_frozen_baseline(self.repo_root)
+        baseline_status = self._inspect_baseline_cached()
         for scope_key, info in baseline_status.items():
             if not info.get("matched"):
                 reasons.append(f"FROZEN_BASELINE_DRIFT:{scope_key}:{info.get('status')}")
@@ -1240,41 +1273,46 @@ class FailClosedMCPGate:
                 },
             }
 
-        explicit_passport_key = (
-            self.key_provider._purpose_keys.get("passport")
-            if isinstance(self.key_provider, StaticKeyProvider)
-            else None
-        )
-        passport_key = explicit_passport_key or self.witness_key
-        passport_doc = build_forensic_passport(
-            repo_root=self.repo_root,
-            ephemeral_payload={"records": self.ledger.records},
-            bundle_manifest={
-                "gate": "mcp_fail_closed_gate.v1",
-                "tool": tool_name,
-                "policy_sha256": self.policy_sha256,
-                "policy_verified": self.policy_verified,
-                "caller_context_sha256": caller_context_sha256,
-            },
-            verification_summary={
-                "decision": "FAIL_CLOSED_REFUSED",
-                "reasons": reasons,
-                "policy_sha256": self.policy_sha256,
-                "policy_verified": self.policy_verified,
-                "caller_context_sha256": caller_context_sha256,
-            },
-            witness_key=passport_key,
-        )
-        self.passport_out.parent.mkdir(parents=True, exist_ok=True)
-        self.passport_out.write_text(
-            json.dumps(passport_doc, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        report = verify_forensic_passport(
-            passport_doc,
-            witness_key=passport_key,
-            live_repo_root=self.repo_root,
-        )
+        try:
+            passport_key = (
+                self.key_provider.get_passport_key()
+                if self.key_provider is not None
+                else self.witness_key
+            )
+        except KeyProviderError:
+            passport_key = self.witness_key
+
+        with self._passport_lock:
+            records_snapshot = list(self.ledger.records)
+            passport_doc = build_forensic_passport(
+                repo_root=self.repo_root,
+                ephemeral_payload={"records": records_snapshot},
+                bundle_manifest={
+                    "gate": "mcp_fail_closed_gate.v1",
+                    "tool": tool_name,
+                    "policy_sha256": self.policy_sha256,
+                    "policy_verified": self.policy_verified,
+                    "caller_context_sha256": caller_context_sha256,
+                },
+                verification_summary={
+                    "decision": "FAIL_CLOSED_REFUSED",
+                    "reasons": reasons,
+                    "policy_sha256": self.policy_sha256,
+                    "policy_verified": self.policy_verified,
+                    "caller_context_sha256": caller_context_sha256,
+                },
+                witness_key=passport_key,
+            )
+            self.passport_out.parent.mkdir(parents=True, exist_ok=True)
+            self.passport_out.write_text(
+                json.dumps(passport_doc, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            report = verify_forensic_passport(
+                passport_doc,
+                witness_key=passport_key,
+                live_repo_root=self.repo_root,
+            )
 
         if should_zeroize:
             _zeroize_mutable_dict(arguments)
@@ -1307,6 +1345,7 @@ class FailClosedMCPGate:
         commitment: Any,
         caller: dict[str, Any] | None = None,
         caller_context_sha256: str | None = None,
+        call_no: int | None = None,
     ) -> dict[str, Any]:
         """ينفّذ الأداة فقط إذا كان الالتزام صادراً عن witness_ledger وGuardedToolExecutor ولم يُستهلك من قبل."""
         if self.key_provider_error is not None or self.key_provider is None:
@@ -1335,6 +1374,7 @@ class FailClosedMCPGate:
         working_args: dict[str, Any] = json.loads(_canonical_json(arguments))
         try:
             with self._guard_lock:
+                effective_call_no = call_no if call_no is not None else self.session_calls
                 cid = str(commitment.commitment_id)
                 if cid in self._consumed_commitment_ids:
                     raise UnboundExecutionError(
@@ -1347,16 +1387,16 @@ class FailClosedMCPGate:
                     tool_name=tool_name,
                     arguments=working_args,
                     policy_sha256=self.policy_sha256,
-                    session_calls=self.session_calls,
+                    session_calls=effective_call_no,
                 )
-                self._consumed_commitment_ids.add(cid)
 
+                next_bound_call = self.bound_execution_calls + 1
                 self._sync_guarded_executor_policy()
                 single_use_commitment = self.guarded_executor.issue_commitment(
-                    commitment_id=f"guarded-{cid}-{self.session_calls}",
+                    commitment_id=f"guarded-{cid}-{next_bound_call}",
                     session_id=self.session_id,
                     tool_name=tool_name,
-                    expected_session_call=self.session_calls,
+                    expected_session_call=next_bound_call,
                     args=working_args,
                 )
                 grant_token = uuid.uuid4().hex
@@ -1384,6 +1424,8 @@ class FailClosedMCPGate:
                         f"GUARDED_EXECUTION_REFUSED:{guarded_receipt.reason_code}",
                         f"GuardedToolExecutor refused execution ({guarded_receipt.reason_code}) [proof_mac={proof_mac}]",
                     )
+                self._consumed_commitment_ids.add(cid)
+                self.bound_execution_calls = next_bound_call
                 assert isinstance(guarded_receipt.result, dict)
                 result = guarded_receipt.result
 
@@ -1396,7 +1438,7 @@ class FailClosedMCPGate:
                 tool_name=tool_name,
                 arguments=working_args,
                 policy_sha256=self.policy_sha256,
-                session_calls=self.session_calls,
+                session_calls=effective_call_no,
                 result=result,
             )
             chained_meta: dict[str, Any] | None = None
@@ -1408,7 +1450,7 @@ class FailClosedMCPGate:
                     "tool_name": tool_name,
                     "arguments": working_args,
                     "policy_sha256": self.policy_sha256,
-                    "session_calls": self.session_calls,
+                    "session_calls": effective_call_no,
                     "result": result,
                     "execution_seal": execution_seal,
                 }
@@ -1482,8 +1524,11 @@ class FailClosedMCPGate:
         raw_caller = params.get("caller") if "caller" in params else params.get("caller_context")
         caller_summary, caller_ctx_hash = _normalize_caller_context(raw_caller)
 
-        if "witness_commitment" in params:
+        with self._guard_lock:
             self.session_calls += 1
+            call_no = self.session_calls
+
+        if "witness_commitment" in params:
             return self._refusal_response(
                 msg_id=msg_id,
                 tool_name=tool_name,
@@ -1495,7 +1540,6 @@ class FailClosedMCPGate:
             )
 
         if raw_caller is not None and caller_summary is None:
-            self.session_calls += 1
             return self._refusal_response(
                 msg_id=msg_id,
                 tool_name=tool_name,
@@ -1506,7 +1550,6 @@ class FailClosedMCPGate:
                 caller_context_sha256=None,
             )
 
-        self.session_calls += 1
         reasons = self._evaluate_request(tool_name, arguments, caller=caller_summary)
 
         if reasons:
@@ -1530,18 +1573,20 @@ class FailClosedMCPGate:
 
         assert self.witness_ledger is not None
         try:
-            commitment = self.witness_ledger.issue_commitment(
-                tool_name=tool_name,
-                arguments=arguments,
-                policy_sha256=self.policy_sha256,
-                session_calls=self.session_calls,
-            )
+            with self._guard_lock:
+                commitment = self.witness_ledger.issue_commitment(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    policy_sha256=self.policy_sha256,
+                    session_calls=call_no,
+                )
             enriched_result = self._execute_bound_tool(
                 tool_name=tool_name,
                 arguments=arguments,
                 commitment=commitment,
                 caller=caller_summary,
                 caller_context_sha256=caller_ctx_hash,
+                call_no=call_no,
             )
             return {"jsonrpc": "2.0", "id": msg_id, "result": enriched_result}
         except WitnessCommitmentError as exc:
