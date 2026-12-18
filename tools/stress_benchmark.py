@@ -72,6 +72,38 @@ def _summarize_breakdown(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]
     return out
 
 
+def _prepare_benchmark_baseline(repo_root: Path) -> dict[str, Any]:
+    """Best-effort baseline freeze for temporary benchmark workspaces."""
+    candidates = [
+        REPO_ROOT / "tools" / "freeze_baseline.py",
+        REPO_ROOT / "tools" / "baseline_freezer.py",
+    ]
+    for script in candidates:
+        if not script.is_file():
+            continue
+        for args in (
+            [sys.executable, str(script), "--repo-root", str(repo_root)],
+            [sys.executable, str(script), str(repo_root)],
+        ):
+            proc = subprocess.run(
+                args,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return {
+                    "prepared": True,
+                    "script": script.name,
+                    "args": args[2:],
+                }
+    return {
+        "prepared": False,
+        "reason": "no_compatible_baseline_freeze_cli",
+    }
+
+
 class ThreadSafeGateHarness:
     """Wraps FailClosedMCPGate with a lock for serialized client-side sequencing."""
 
@@ -233,17 +265,36 @@ def _run_tamper_probe(
     reader_script: Path,
     env: dict[str, str],
 ) -> dict[str, Any]:
+    expected_verdict = "IMPOSSIBLE_CONTRADICTION"
     if not ledger_path.exists() or not reader_script.exists():
-        return {"checked": False, "passed": False, "reason": "missing_ledger_or_reader"}
+        return {
+            "checked": False,
+            "passed": False,
+            "expected_verdict": expected_verdict,
+            "matches_expected_verdict": False,
+            "reason": "missing_ledger_or_reader",
+        }
 
     lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if not lines:
-        return {"checked": False, "passed": False, "reason": "empty_ledger"}
+        return {
+            "checked": False,
+            "passed": False,
+            "expected_verdict": expected_verdict,
+            "matches_expected_verdict": False,
+            "reason": "empty_ledger",
+        }
 
     last_obj = json.loads(lines[-1])
     original_seal_hash = last_obj.get("seal_hash")
     if not isinstance(original_seal_hash, str) or not original_seal_hash:
-        return {"checked": False, "passed": False, "reason": "missing_seal_hash_in_last_record"}
+        return {
+            "checked": False,
+            "passed": False,
+            "expected_verdict": expected_verdict,
+            "matches_expected_verdict": False,
+            "reason": "missing_seal_hash_in_last_record",
+        }
 
     flipped_char = "0" if original_seal_hash[-1] != "0" else "f"
     last_obj["seal_hash"] = original_seal_hash[:-1] + flipped_char
@@ -273,12 +324,15 @@ def _run_tamper_probe(
             except json.JSONDecodeError:
                 verdict = None
 
-        passed = proc.returncode == 2 and verdict == "IMPOSSIBLE_CONTRADICTION"
+        matches_expected = verdict == expected_verdict
+        passed = proc.returncode == 2 and matches_expected
         return {
             "checked": True,
             "passed": passed,
             "target": "last_record.seal_hash",
+            "expected_verdict": expected_verdict,
             "verdict": verdict,
+            "matches_expected_verdict": matches_expected,
             "rejected_nonzero_exit": proc.returncode != 0,
             "exit_code": proc.returncode,
         }
@@ -326,6 +380,7 @@ def _run_mode(
     with tempfile.TemporaryDirectory() as tmp_repo:
         repo_root = Path(tmp_repo)
         (repo_root / "README.md").write_text("# Benchmark Workspace\n", encoding="utf-8")
+        baseline_prep = _prepare_benchmark_baseline(repo_root)
 
         gate = FailClosedMCPGate(
             repo_root=repo_root,
@@ -418,6 +473,12 @@ def _run_mode(
         valid_lat = sorted(r["latency_ms"] for r in results if r["type"] == "valid" and r["allowed"])
         denied_lat = sorted(r["latency_ms"] for r in results if not r["allowed"])
 
+        warnings: list[str] = []
+        if len(valid_lat) == 0:
+            warnings.append(
+                "ZERO_VALID_ALLOWED: all valid requests were refused (likely FROZEN_BASELINE_DRIFT in temp workspace)"
+            )
+
         artifacts_sha256 = {
             p.name: _sha256_file(p)
             for p in (refusal_ledger, execution_ledger, passport_path, watermark_path)
@@ -434,6 +495,8 @@ def _run_mode(
         summary: dict[str, Any] = {
             "mode": mode_name,
             "direct_gate_race": direct_race,
+            "baseline_prep": baseline_prep,
+            "warnings": warnings,
             "total_mixed_requests": total,
             "concurrent_workers": workers,
             "duration_sec": round(total_sec, 3),
@@ -465,6 +528,11 @@ def _run_mode(
                 },
             },
             "artifacts_sha256": artifacts_sha256,
+            "audit_note": (
+                "External auditors can verify reproducibility by matching artifacts_sha256 "
+                "against the persisted ledgers and confirming tamper_probe.verdict == "
+                "tamper_probe.expected_verdict (IMPOSSIBLE_CONTRADICTION)."
+            ),
         }
 
         if refusal_ledger.exists():
