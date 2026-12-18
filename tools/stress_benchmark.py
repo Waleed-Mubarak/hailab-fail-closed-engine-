@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import tools.mcp_fail_closed_gate as gate_mod  # noqa: E402
+from tools.forensic_passport import CERTIFIED_BASELINE  # noqa: E402
 from tools.mcp_fail_closed_gate import FailClosedMCPGate  # noqa: E402
 
 # Ephemeral non-production benchmark key; never use in staging or production.
@@ -74,6 +75,41 @@ def _summarize_breakdown(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]
     return out
 
 
+def _hydrate_frozen_baseline(source_root: Path, target_root: Path) -> dict[str, Any]:
+    """Copies CERTIFIED_BASELINE artifacts into target_root without bypassing gate checks."""
+    copied: list[str] = []
+    missing: list[str] = []
+
+    for scope_key, meta in CERTIFIED_BASELINE.items():
+        rel_file = str(meta["file"])
+        src = source_root / rel_file
+        dst = target_root / rel_file
+        if not src.is_file():
+            missing.append(f"{scope_key}:{rel_file}")
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        copied.append(rel_file)
+
+    optional_copied: list[str] = []
+    for optional_rel in ("reports/baseline_attestation.json", "tools/policy.json"):
+        src = source_root / optional_rel
+        if src.is_file():
+            dst = target_root / optional_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            optional_copied.append(optional_rel)
+
+    return {
+        "mode": "hydrated_frozen_baseline",
+        "source_root": str(source_root.resolve()),
+        "copied_scopes": len(copied),
+        "optional_copied": optional_copied,
+        "missing_scopes": missing,
+        "baseline_check_bypassed": False,
+    }
+
+
 @contextmanager
 def _baseline_check_scope(skip_baseline_check: bool) -> Iterator[None]:
     """Keeps frozen-baseline verification enabled by default; optionally bypasses in-process for benchmarks."""
@@ -93,6 +129,7 @@ def _prepare_workspace(
     *,
     baseline_repo_root: Path | None,
     skip_baseline_check: bool,
+    hydrate_baseline: bool,
 ) -> tuple[tempfile.TemporaryDirectory[str] | None, Path, dict[str, Any]]:
     if baseline_repo_root is not None:
         resolved = baseline_repo_root.resolve()
@@ -101,6 +138,7 @@ def _prepare_workspace(
             resolved,
             {
                 "mode": "bound_baseline_repo",
+                "baseline_source": str(resolved),
                 "repo_root": str(resolved),
                 "baseline_check_bypassed": skip_baseline_check,
             },
@@ -109,15 +147,30 @@ def _prepare_workspace(
     tmp_repo = tempfile.TemporaryDirectory()
     repo_root = Path(tmp_repo.name)
     (repo_root / "README.md").write_text("# Benchmark Workspace\n", encoding="utf-8")
-    return (
-        tmp_repo,
-        repo_root,
-        {
-            "mode": "ephemeral_temp_workspace",
-            "repo_root": str(repo_root),
-            "baseline_check_bypassed": skip_baseline_check,
-        },
-    )
+
+    prep_meta: dict[str, Any] = {
+        "mode": "ephemeral_temp_workspace",
+        "baseline_source": "none",
+        "repo_root": str(repo_root),
+        "baseline_check_bypassed": skip_baseline_check,
+    }
+
+    if hydrate_baseline:
+        hydration = _hydrate_frozen_baseline(REPO_ROOT, repo_root)
+        if hydration["missing_scopes"]:
+            tmp_repo.cleanup()
+            raise RuntimeError(
+                f"Missing CERTIFIED_BASELINE files in REPO_ROOT: {hydration['missing_scopes']}"
+            )
+        prep_meta.update(
+            {
+                "mode": "hydrated_ephemeral_workspace",
+                "baseline_source": str(REPO_ROOT.resolve()),
+                "hydration": hydration,
+            }
+        )
+
+    return (tmp_repo, repo_root, prep_meta)
 
 
 class ThreadSafeGateHarness:
@@ -385,6 +438,7 @@ def _run_mode(
     out_dir: Path,
     baseline_repo_root: Path | None,
     skip_baseline_check: bool,
+    hydrate_baseline: bool,
 ) -> dict[str, Any]:
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -398,6 +452,7 @@ def _run_mode(
     tmp_repo, repo_root, baseline_prep = _prepare_workspace(
         baseline_repo_root=baseline_repo_root,
         skip_baseline_check=skip_baseline_check,
+        hydrate_baseline=hydrate_baseline,
     )
     try:
         with _baseline_check_scope(skip_baseline_check):
@@ -613,6 +668,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional repository root containing a valid frozen baseline",
     )
     parser.add_argument(
+        "--hydrate-baseline",
+        action="store_true",
+        help="Copy CERTIFIED_BASELINE files into temporary workspace without bypassing gate checks",
+    )
+    parser.add_argument(
         "--skip-baseline-check",
         action="store_true",
         help="Benchmark-only override that temporarily bypasses inspect_frozen_baseline",
@@ -651,6 +711,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir / mode,
             baseline_repo_root=args.repo_root,
             skip_baseline_check=args.skip_baseline_check,
+            hydrate_baseline=args.hydrate_baseline,
         )
         reports[mode] = mode_summary
         if args.strict_invariants:
