@@ -453,10 +453,13 @@ def verify_execution_seal(
 def _append_execution_seal_record(
     execution_ledger_path: Path,
     record: dict[str, Any],
+    *,
+    lock_timeout_sec: float = 15.0,
 ) -> dict[str, Any]:
     path = Path(execution_ledger_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_ledger_lock(path):
+    effective_timeout = max(0.1, float(lock_timeout_sec))
+    with exclusive_ledger_lock(path, timeout_sec=effective_timeout):
         seal_seq, prev_seal_hash = _load_last_execution_seal_unlocked(path)
         enriched = dict(record)
         enriched["seal_seq"] = seal_seq
@@ -783,6 +786,7 @@ class FailClosedMCPGate:
         require_caller_context: bool = False,
         key_provider: KeyProvider | None = None,
         lock_timeout_sec: float = 2.0,
+        execution_lock_timeout_sec: float = 15.0,
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
         session_id: str | None = None,
@@ -801,6 +805,10 @@ class FailClosedMCPGate:
         self.policy_public_key_path = policy_public_key_path
         self.require_policy_signature = require_policy_signature
         self.require_caller_context = require_caller_context
+        self.execution_lock_timeout_sec = max(
+            float(lock_timeout_sec),
+            float(execution_lock_timeout_sec),
+        )
         self.baseline_cache_ttl_sec = max(0.0, float(baseline_cache_ttl_sec))
 
         self.ledger: PersistentRefusalLedger | None = None
@@ -1462,6 +1470,7 @@ class FailClosedMCPGate:
                 persisted_rec = _append_execution_seal_record(
                     self.execution_ledger_path,
                     seal_record,
+                    lock_timeout_sec=self.execution_lock_timeout_sec,
                 )
                 chained_meta = {
                     "seal_seq": persisted_rec["seal_seq"],
@@ -1632,6 +1641,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional JSONL path to append bound execution seals on allowed tool calls",
     )
+    parser.add_argument(
+        "--execution-lock-timeout",
+        type=float,
+        default=15.0,
+        help="Exclusive lock timeout (seconds) for appending to --execution-ledger",
+    )
     parser.add_argument("--witness-key-hex", default="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
     parser.add_argument("--policy", type=Path, default=None, help="Path to policy JSON file")
     parser.add_argument("--policy-sig", type=Path, default=None, help="Path to policy signature JSON file")
@@ -1681,6 +1696,7 @@ def main(argv: list[str] | None = None) -> int:
         require_policy_signature=args.require_policy_signature,
         require_caller_context=args.require_caller_context,
         key_provider=provider,
+        execution_lock_timeout_sec=args.execution_lock_timeout,
     )
 
     for raw_line in sys.stdin:
