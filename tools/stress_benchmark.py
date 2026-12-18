@@ -22,13 +22,15 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import tools.mcp_fail_closed_gate as gate_mod  # noqa: E402
 from tools.mcp_fail_closed_gate import FailClosedMCPGate  # noqa: E402
 
 # Ephemeral non-production benchmark key; never use in staging or production.
@@ -72,36 +74,50 @@ def _summarize_breakdown(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]
     return out
 
 
-def _prepare_benchmark_baseline(repo_root: Path) -> dict[str, Any]:
-    """Best-effort baseline freeze for temporary benchmark workspaces."""
-    candidates = [
-        REPO_ROOT / "tools" / "freeze_baseline.py",
-        REPO_ROOT / "tools" / "baseline_freezer.py",
-    ]
-    for script in candidates:
-        if not script.is_file():
-            continue
-        for args in (
-            [sys.executable, str(script), "--repo-root", str(repo_root)],
-            [sys.executable, str(script), str(repo_root)],
-        ):
-            proc = subprocess.run(
-                args,
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0:
-                return {
-                    "prepared": True,
-                    "script": script.name,
-                    "args": args[2:],
-                }
-    return {
-        "prepared": False,
-        "reason": "no_compatible_baseline_freeze_cli",
-    }
+@contextmanager
+def _baseline_check_scope(skip_baseline_check: bool) -> Iterator[None]:
+    """Keeps frozen-baseline verification enabled by default; optionally bypasses in-process for benchmarks."""
+    if not skip_baseline_check:
+        yield
+        return
+
+    orig_inspect = gate_mod.inspect_frozen_baseline
+    gate_mod.inspect_frozen_baseline = lambda _repo_root: {}
+    try:
+        yield
+    finally:
+        gate_mod.inspect_frozen_baseline = orig_inspect
+
+
+def _prepare_workspace(
+    *,
+    baseline_repo_root: Path | None,
+    skip_baseline_check: bool,
+) -> tuple[tempfile.TemporaryDirectory[str] | None, Path, dict[str, Any]]:
+    if baseline_repo_root is not None:
+        resolved = baseline_repo_root.resolve()
+        return (
+            None,
+            resolved,
+            {
+                "mode": "bound_baseline_repo",
+                "repo_root": str(resolved),
+                "baseline_check_bypassed": skip_baseline_check,
+            },
+        )
+
+    tmp_repo = tempfile.TemporaryDirectory()
+    repo_root = Path(tmp_repo.name)
+    (repo_root / "README.md").write_text("# Benchmark Workspace\n", encoding="utf-8")
+    return (
+        tmp_repo,
+        repo_root,
+        {
+            "mode": "ephemeral_temp_workspace",
+            "repo_root": str(repo_root),
+            "baseline_check_bypassed": skip_baseline_check,
+        },
+    )
 
 
 class ThreadSafeGateHarness:
@@ -367,6 +383,8 @@ def _run_mode(
     contenders: int,
     seed: int,
     out_dir: Path,
+    baseline_repo_root: Path | None,
+    skip_baseline_check: bool,
 ) -> dict[str, Any]:
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -377,202 +395,209 @@ def _run_mode(
     passport_path = out_dir / "passport.json"
     watermark_path = out_dir / "watermark.json"
 
-    with tempfile.TemporaryDirectory() as tmp_repo:
-        repo_root = Path(tmp_repo)
-        (repo_root / "README.md").write_text("# Benchmark Workspace\n", encoding="utf-8")
-        baseline_prep = _prepare_benchmark_baseline(repo_root)
+    tmp_repo, repo_root, baseline_prep = _prepare_workspace(
+        baseline_repo_root=baseline_repo_root,
+        skip_baseline_check=skip_baseline_check,
+    )
+    try:
+        with _baseline_check_scope(skip_baseline_check):
+            gate = FailClosedMCPGate(
+                repo_root=repo_root,
+                ledger_path=refusal_ledger,
+                passport_out=passport_path,
+                witness_key=BENCHMARK_WITNESS_KEY,
+                execution_ledger_path=execution_ledger,
+                watermark_path=watermark_path,
+            )
+            invoker: ThreadSafeGateHarness | DirectGateInvoker = (
+                DirectGateInvoker(gate) if direct_race else ThreadSafeGateHarness(gate)
+            )
 
-        gate = FailClosedMCPGate(
-            repo_root=repo_root,
-            ledger_path=refusal_ledger,
-            passport_out=passport_path,
-            witness_key=BENCHMARK_WITNESS_KEY,
-            execution_ledger_path=execution_ledger,
-            watermark_path=watermark_path,
-        )
-        invoker: ThreadSafeGateHarness | DirectGateInvoker = (
-            DirectGateInvoker(gate) if direct_race else ThreadSafeGateHarness(gate)
-        )
+            # 1) Barrier-synchronized contention diagnostic rounds (non-enforced contract)
+            contest_rounds = max(1, min(10, total // 100))
+            contest_results: list[dict[str, Any]] = []
+            contest_start = time.perf_counter()
+            for round_idx in range(contest_rounds):
+                contest_id = f"contest-round-{round_idx}"
+                barrier = threading.Barrier(contenders)
+                with ThreadPoolExecutor(max_workers=contenders) as pool:
+                    futures = [
+                        pool.submit(
+                            run_single_case,
+                            invoker,
+                            round_idx * contenders + i,
+                            "contention_probe",
+                            contest_id,
+                            barrier,
+                        )
+                        for i in range(contenders)
+                    ]
+                    for fut in as_completed(futures):
+                        contest_results.append(fut.result())
+            contest_sec = time.perf_counter() - contest_start
 
-        # 1) Barrier-synchronized contention diagnostic rounds (non-enforced contract)
-        contest_rounds = max(1, min(10, total // 100))
-        contest_results: list[dict[str, Any]] = []
-        contest_start = time.perf_counter()
-        for round_idx in range(contest_rounds):
-            contest_id = f"contest-round-{round_idx}"
-            barrier = threading.Barrier(contenders)
-            with ThreadPoolExecutor(max_workers=contenders) as pool:
+            winners_per_round: dict[str, int] = {}
+            for r in contest_results:
+                key = r["contest_key"]
+                winners_per_round.setdefault(key, 0)
+                if r["allowed"]:
+                    winners_per_round[key] += 1
+
+            # 2) Mixed high-volume adversarial + valid workload
+            replay_buckets = max(1, total // 40)
+            workloads: list[tuple[int, str, str]] = []
+            for i in range(total):
+                mod = i % 40
+                if mod < 30:
+                    workloads.append((i, "valid", ""))
+                elif mod < 34:
+                    workloads.append((i, "policy_violation", ""))
+                elif mod < 37:
+                    workloads.append((i, "toctou_drift", ""))
+                else:
+                    bucket = i % replay_buckets
+                    workloads.append((i, "replay_race", f"external-witness-{bucket}"))
+
+            rng = random.Random(seed)
+            rng.shuffle(workloads)
+
+            t0 = time.perf_counter()
+            results: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [
-                    pool.submit(
-                        run_single_case,
-                        invoker,
-                        round_idx * contenders + i,
-                        "contention_probe",
-                        contest_id,
-                        barrier,
-                    )
-                    for i in range(contenders)
+                    pool.submit(run_single_case, invoker, cid, ctype, replay_id, None)
+                    for cid, ctype, replay_id in workloads
                 ]
                 for fut in as_completed(futures):
-                    contest_results.append(fut.result())
-        contest_sec = time.perf_counter() - contest_start
+                    results.append(fut.result())
+            total_sec = time.perf_counter() - t0
+    finally:
+        if tmp_repo is not None:
+            tmp_repo.cleanup()
 
-        winners_per_round: dict[str, int] = {}
-        for r in contest_results:
-            key = r["contest_key"]
-            winners_per_round.setdefault(key, 0)
-            if r["allowed"]:
-                winners_per_round[key] += 1
+    mixed_breakdown = _summarize_breakdown(results)
+    contest_breakdown = _summarize_breakdown(contest_results)
+    unexpected_exceptions = sum(1 for r in (results + contest_results) if r["error_code"] == -32099)
 
-        # 2) Mixed high-volume adversarial + valid workload
-        replay_buckets = max(1, total // 40)
-        workloads: list[tuple[int, str, str]] = []
-        for i in range(total):
-            mod = i % 40
-            if mod < 30:
-                workloads.append((i, "valid", ""))
-            elif mod < 34:
-                workloads.append((i, "policy_violation", ""))
-            elif mod < 37:
-                workloads.append((i, "toctou_drift", ""))
-            else:
-                bucket = i % replay_buckets
-                workloads.append((i, "replay_race", f"external-witness-{bucket}"))
-
-        rng = random.Random(seed)
-        rng.shuffle(workloads)
-
-        t0 = time.perf_counter()
-        results: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [
-                pool.submit(run_single_case, invoker, cid, ctype, replay_id, None)
-                for cid, ctype, replay_id in workloads
-            ]
-            for fut in as_completed(futures):
-                results.append(fut.result())
-        total_sec = time.perf_counter() - t0
-
-        mixed_breakdown = _summarize_breakdown(results)
-        contest_breakdown = _summarize_breakdown(contest_results)
-        unexpected_exceptions = sum(1 for r in (results + contest_results) if r["error_code"] == -32099)
-
-        leaked_policy = mixed_breakdown.get("policy_violation", {}).get("allowed", 0)
-        leaked_toctou = mixed_breakdown.get("toctou_drift", {}).get("allowed", 0)
-        leaked_replay = mixed_breakdown.get("replay_race", {}).get("allowed", 0)
-        if leaked_policy > 0 or leaked_toctou > 0 or leaked_replay > 0:
-            raise RuntimeError(
-                f"[{mode_name}] FAIL-CLOSED BREACH: "
-                f"policy={leaked_policy}, toctou={leaked_toctou}, replay={leaked_replay}"
-            )
-
-        non_single_winner_rounds = {
-            k: v for k, v in winners_per_round.items() if v != 1
-        }
-
-        valid_lat = sorted(r["latency_ms"] for r in results if r["type"] == "valid" and r["allowed"])
-        denied_lat = sorted(r["latency_ms"] for r in results if not r["allowed"])
-
-        warnings: list[str] = []
-        if len(valid_lat) == 0:
-            warnings.append(
-                "ZERO_VALID_ALLOWED: all valid requests were refused (likely FROZEN_BASELINE_DRIFT in temp workspace)"
-            )
-
-        artifacts_sha256 = {
-            p.name: _sha256_file(p)
-            for p in (refusal_ledger, execution_ledger, passport_path, watermark_path)
-            if p.exists()
-        }
-
-        env = os.environ.copy()
-        env["PYTHONPATH"] = (
-            f"{REPO_ROOT}{os.pathsep}{env['PYTHONPATH']}"
-            if env.get("PYTHONPATH")
-            else str(REPO_ROOT)
+    leaked_policy = mixed_breakdown.get("policy_violation", {}).get("allowed", 0)
+    leaked_toctou = mixed_breakdown.get("toctou_drift", {}).get("allowed", 0)
+    leaked_replay = mixed_breakdown.get("replay_race", {}).get("allowed", 0)
+    if leaked_policy > 0 or leaked_toctou > 0 or leaked_replay > 0:
+        raise RuntimeError(
+            f"[{mode_name}] FAIL-CLOSED BREACH: "
+            f"policy={leaked_policy}, toctou={leaked_toctou}, replay={leaked_replay}"
         )
 
-        summary: dict[str, Any] = {
-            "mode": mode_name,
-            "direct_gate_race": direct_race,
-            "baseline_prep": baseline_prep,
-            "warnings": warnings,
-            "total_mixed_requests": total,
-            "concurrent_workers": workers,
-            "duration_sec": round(total_sec, 3),
-            "throughput_req_per_sec": round(total / max(total_sec, 1e-6), 2),
-            "unexpected_exceptions": unexpected_exceptions,
-            "contention_diagnostics": {
-                "contract_enforced": False,
-                "note": "FailClosedMCPGate does not enforce params.idempotency_key single-winner semantics",
-                "rounds": contest_rounds,
-                "contenders_per_round": contenders,
-                "duration_sec": round(contest_sec, 3),
-                "breakdown": contest_breakdown,
-                "winners_per_round": winners_per_round,
-                "non_single_winner_rounds": non_single_winner_rounds,
+    non_single_winner_rounds = {
+        k: v for k, v in winners_per_round.items() if v != 1
+    }
+
+    valid_lat = sorted(r["latency_ms"] for r in results if r["type"] == "valid" and r["allowed"])
+    denied_lat = sorted(r["latency_ms"] for r in results if not r["allowed"])
+
+    warnings: list[str] = []
+    if skip_baseline_check:
+        warnings.append("BASELINE_CHECK_BYPASSED: inspect_frozen_baseline was monkeypatched for this run")
+    if len(valid_lat) == 0:
+        warnings.append(
+            "ZERO_VALID_ALLOWED: all valid requests were refused (likely FROZEN_BASELINE_DRIFT in workspace)"
+        )
+
+    artifacts_sha256 = {
+        p.name: _sha256_file(p)
+        for p in (refusal_ledger, execution_ledger, passport_path, watermark_path)
+        if p.exists()
+    }
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = (
+        f"{REPO_ROOT}{os.pathsep}{env['PYTHONPATH']}"
+        if env.get("PYTHONPATH")
+        else str(REPO_ROOT)
+    )
+
+    summary: dict[str, Any] = {
+        "mode": mode_name,
+        "direct_gate_race": direct_race,
+        "frozen_baseline_bound": not skip_baseline_check,
+        "baseline_prep": baseline_prep,
+        "warnings": warnings,
+        "total_mixed_requests": total,
+        "concurrent_workers": workers,
+        "duration_sec": round(total_sec, 3),
+        "throughput_req_per_sec": round(total / max(total_sec, 1e-6), 2),
+        "unexpected_exceptions": unexpected_exceptions,
+        "contention_diagnostics": {
+            "contract_enforced": False,
+            "note": "FailClosedMCPGate does not enforce params.idempotency_key single-winner semantics",
+            "rounds": contest_rounds,
+            "contenders_per_round": contenders,
+            "duration_sec": round(contest_sec, 3),
+            "breakdown": contest_breakdown,
+            "winners_per_round": winners_per_round,
+            "non_single_winner_rounds": non_single_winner_rounds,
+        },
+        "mixed_breakdown": mixed_breakdown,
+        "latency_ms": {
+            "valid_allowed": {
+                "count": len(valid_lat),
+                "p50": _percentile(valid_lat, 0.50),
+                "p99": _percentile(valid_lat, 0.99),
+                "max": round(max(valid_lat, default=0.0), 3),
             },
-            "mixed_breakdown": mixed_breakdown,
-            "latency_ms": {
-                "valid_allowed": {
-                    "count": len(valid_lat),
-                    "p50": _percentile(valid_lat, 0.50),
-                    "p99": _percentile(valid_lat, 0.99),
-                    "max": round(max(valid_lat, default=0.0), 3),
-                },
-                "adversarial_refused": {
-                    "count": len(denied_lat),
-                    "p50": _percentile(denied_lat, 0.50),
-                    "p99": _percentile(denied_lat, 0.99),
-                    "max": round(max(denied_lat, default=0.0), 3),
-                },
+            "adversarial_refused": {
+                "count": len(denied_lat),
+                "p50": _percentile(denied_lat, 0.50),
+                "p99": _percentile(denied_lat, 0.99),
+                "max": round(max(denied_lat, default=0.0), 3),
             },
-            "artifacts_sha256": artifacts_sha256,
-            "audit_note": (
-                "External auditors can verify reproducibility by matching artifacts_sha256 "
-                "against the persisted ledgers and confirming tamper_probe.verdict == "
-                "tamper_probe.expected_verdict (IMPOSSIBLE_CONTRADICTION)."
-            ),
-        }
+        },
+        "artifacts_sha256": artifacts_sha256,
+        "audit_note": (
+            "External auditors can verify reproducibility by matching artifacts_sha256 "
+            "against the persisted ledgers and confirming tamper_probe.verdict == "
+            "tamper_probe.expected_verdict (IMPOSSIBLE_CONTRADICTION)."
+        ),
+    }
 
-        if refusal_ledger.exists():
-            kri_proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(REPO_ROOT / "tools" / "grc_kri_report.py"),
-                    "--ledger",
-                    str(refusal_ledger),
-                    "--format",
-                    "json",
-                ],
-                cwd=str(REPO_ROOT),
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            summary["grc_kri"] = json.loads(kri_proc.stdout)
+    if refusal_ledger.exists():
+        kri_proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "tools" / "grc_kri_report.py"),
+                "--ledger",
+                str(refusal_ledger),
+                "--format",
+                "json",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        summary["grc_kri"] = json.loads(kri_proc.stdout)
 
-        isr_script = REPO_ROOT / "tools" / "impossible_state_reader.py"
-        if execution_ledger.exists() and isr_script.exists():
-            isr_proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(isr_script),
-                    str(execution_ledger),
-                    "--json",
-                    "--fail-on-contradiction",
-                ],
-                cwd=str(REPO_ROOT),
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            summary["impossible_state_reader"] = json.loads(isr_proc.stdout)
-            summary["tamper_probe"] = _run_tamper_probe(execution_ledger, isr_script, env)
+    isr_script = REPO_ROOT / "tools" / "impossible_state_reader.py"
+    if execution_ledger.exists() and isr_script.exists():
+        isr_proc = subprocess.run(
+            [
+                sys.executable,
+                str(isr_script),
+                str(execution_ledger),
+                "--json",
+                "--fail-on-contradiction",
+            ],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        summary["impossible_state_reader"] = json.loads(isr_proc.stdout)
+        summary["tamper_probe"] = _run_tamper_probe(execution_ledger, isr_script, env)
 
-        return summary
+    return summary
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -581,6 +606,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=32, help="Concurrent workers")
     parser.add_argument("--contenders", type=int, default=16, help="Threads racing per contention round")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic shuffle seed")
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="Optional repository root containing a valid frozen baseline",
+    )
+    parser.add_argument(
+        "--skip-baseline-check",
+        action="store_true",
+        help="Benchmark-only override that temporarily bypasses inspect_frozen_baseline",
+    )
     parser.add_argument(
         "--race-mode",
         choices=("serialized", "direct", "both"),
@@ -613,6 +649,8 @@ def main(argv: list[str] | None = None) -> int:
             contenders=args.contenders,
             seed=args.seed,
             out_dir=args.out_dir / mode,
+            baseline_repo_root=args.repo_root,
+            skip_baseline_check=args.skip_baseline_check,
         )
         reports[mode] = mode_summary
         if args.strict_invariants:
