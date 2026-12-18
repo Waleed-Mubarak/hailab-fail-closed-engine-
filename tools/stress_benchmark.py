@@ -181,6 +181,7 @@ def _build_gate_instance(
     execution_ledger_path: Path,
     watermark_path: Path,
     direct_race: bool,
+    execution_lock_timeout_sec: float = 30.0,
 ) -> tuple[FailClosedMCPGate, ThreadSafeGateHarness | DirectGateInvoker]:
     gate = FailClosedMCPGate(
         repo_root=repo_root,
@@ -189,6 +190,7 @@ def _build_gate_instance(
         witness_key=BENCHMARK_WITNESS_KEY,
         execution_ledger_path=execution_ledger_path,
         watermark_path=watermark_path,
+        execution_lock_timeout_sec=execution_lock_timeout_sec,
     )
     invoker: ThreadSafeGateHarness | DirectGateInvoker = (
         DirectGateInvoker(gate) if direct_race else ThreadSafeGateHarness(gate)
@@ -462,6 +464,7 @@ def _run_mode(
     baseline_repo_root: Path | None,
     skip_baseline_check: bool,
     hydrate_baseline: bool,
+    execution_lock_timeout_sec: float = 30.0,
 ) -> dict[str, Any]:
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -495,6 +498,7 @@ def _run_mode(
                 execution_ledger_path=contest_execution_ledger,
                 watermark_path=contest_watermark_path,
                 direct_race=direct_race,
+                execution_lock_timeout_sec=execution_lock_timeout_sec,
             )
 
             contest_rounds = max(1, min(10, total // 100))
@@ -534,6 +538,7 @@ def _run_mode(
                 execution_ledger_path=execution_ledger,
                 watermark_path=watermark_path,
                 direct_race=direct_race,
+                execution_lock_timeout_sec=execution_lock_timeout_sec,
             )
 
             replay_buckets = max(1, total // 40)
@@ -613,6 +618,7 @@ def _run_mode(
         "mode": mode_name,
         "direct_gate_race": direct_race,
         "frozen_baseline_bound": not skip_baseline_check,
+        "execution_lock_timeout_sec": execution_lock_timeout_sec,
         "baseline_prep": baseline_prep,
         "warnings": warnings,
         "total_mixed_requests": total,
@@ -725,6 +731,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Benchmark-only override that temporarily bypasses inspect_frozen_baseline",
     )
     parser.add_argument(
+        "--execution-lock-timeout",
+        type=float,
+        default=30.0,
+        help="Exclusive lock timeout (seconds) for execution_seals.jsonl under direct races",
+    )
+    parser.add_argument(
         "--race-mode",
         choices=("serialized", "direct", "both"),
         default="both",
@@ -759,6 +771,7 @@ def main(argv: list[str] | None = None) -> int:
             baseline_repo_root=args.repo_root,
             skip_baseline_check=args.skip_baseline_check,
             hydrate_baseline=args.hydrate_baseline,
+            execution_lock_timeout_sec=args.execution_lock_timeout,
         )
         reports[mode] = mode_summary
         if args.strict_invariants:
