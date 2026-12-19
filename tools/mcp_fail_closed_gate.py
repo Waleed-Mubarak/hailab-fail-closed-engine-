@@ -8,6 +8,7 @@ maintains a persistent hash-chained refusal ledger, and issues Forensic Passport
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import hmac
 import json
@@ -727,17 +728,21 @@ class PersistentRefusalLedger:
             prev_hash = self._last_hash()
             receipt_type = "ZEROIZATION_RECEIPT" if zeroized else "REFUSAL_RECEIPT"
 
+            safe_arguments = copy.deepcopy(arguments)
+            safe_reasons = list(reasons)
+            safe_caller = copy.deepcopy(caller) if caller is not None else None
+
             payload = {
                 "seq": seq,
                 "receipt_type": receipt_type,
                 "zeroized": zeroized,
                 "tool_name": tool_name,
-                "arguments": arguments,
-                "reasons": reasons,
+                "arguments": safe_arguments,
+                "reasons": safe_reasons,
                 "prev_receipt_hash": prev_hash,
             }
-            if caller is not None:
-                payload["caller"] = caller
+            if safe_caller is not None:
+                payload["caller"] = safe_caller
             if caller_context_sha256 is not None:
                 payload["caller_context_sha256"] = caller_context_sha256
 
