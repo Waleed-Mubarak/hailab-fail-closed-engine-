@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import tempfile
@@ -74,13 +75,14 @@ class TestGateAdversarialConcurrency(unittest.TestCase):
 
         def attacker(idx: int) -> None:
             tool_name, args = attack_cases[idx % len(attack_cases)]
+            thread_args = copy.deepcopy(args)
             barrier.wait(timeout=3.0)
             resp = self.gate.handle_rpc_message(
                 {
                     "jsonrpc": "2.0",
                     "id": f"burst-{idx}",
                     "method": "tools/call",
-                    "params": {"name": tool_name, "arguments": args},
+                    "params": {"name": tool_name, "arguments": thread_args},
                 }
             )
             with results_lock:
