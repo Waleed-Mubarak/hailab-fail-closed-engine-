@@ -86,6 +86,7 @@ def _format_summary_lines(reports: dict[str, Any]) -> list[str]:
         lat = ((report.get("latency_ms") or {}).get("valid_allowed")) or {}
         mix = report.get("mixed_breakdown") or {}
         winners = ((report.get("contention_diagnostics") or {}).get("winners_per_round")) or {}
+        warnings = report.get("warnings") or []
 
         valid_bucket = mix.get("valid") or {}
         valid_ok = valid_bucket.get("allowed", 0)
@@ -98,17 +99,19 @@ def _format_summary_lines(reports: dict[str, Any]) -> list[str]:
         )
         artifacts = report.get("artifacts_sha256") or {}
         sha = next(iter(artifacts.values()), "n/a")[:12]
+        warn_tag = f"WARN={len(warnings)}" if warnings else "WARN=0"
 
         lines.append(
             f"[{mode}] req={report.get('total_mixed_requests')} "
             f"valid={valid_ok}/{valid_tot} "
             f"rps={report.get('throughput_req_per_sec')} "
             f"p50/p99={lat.get('p50')}/{lat.get('p99')}ms "
+            f"gate_p50/p99={lat.get('gate_p50')}/{lat.get('gate_p99')}ms "
             f"leaks={leaks} exc={report.get('unexpected_exceptions')} "
             f"zero_w={zero_w}/{len(winners)} "
             f"ISR={isr.get('verdict')}({isr.get('records_analyzed')}) "
             f"TAMPER={tamper.get('verdict')}:{'PASS' if tamper.get('passed') else 'FAIL'} "
-            f"KRI_ev={kri.get('total_events')} SHA={sha}"
+            f"KRI_ev={kri.get('total_events')} {warn_tag} SHA={sha}"
         )
     return lines
 
@@ -365,10 +368,12 @@ def run_single_case(
     else:
         raise ValueError(f"Unsupported case_type: {case_type}")
 
+    wait_start = time.perf_counter()
     if barrier is not None:
         barrier.wait()
+    barrier_wait_ms = (time.perf_counter() - wait_start) * 1000.0
 
-    start = time.perf_counter()
+    gate_start = time.perf_counter()
     try:
         resp = invoker.call(req)
         err_obj = resp.get("error") if isinstance(resp.get("error"), dict) else {}
@@ -378,7 +383,7 @@ def run_single_case(
         resp = {"error": {"code": -32099, "message": str(exc)}}
         err_code = -32099
         reasons = [str(exc)]
-    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    gate_elapsed_ms = (time.perf_counter() - gate_start) * 1000.0
 
     allowed = "result" in resp and "error" not in resp
     return {
@@ -388,7 +393,9 @@ def run_single_case(
         "allowed": allowed,
         "error_code": err_code,
         "reasons": reasons if isinstance(reasons, list) else [],
-        "latency_ms": round(elapsed_ms, 3),
+        "barrier_wait_ms": round(barrier_wait_ms, 3),
+        "gate_latency_ms": round(gate_elapsed_ms, 3),
+        "latency_ms": round(barrier_wait_ms + gate_elapsed_ms, 3),
     }
 
 
@@ -626,6 +633,8 @@ def _run_mode(
 
     valid_lat = sorted(r["latency_ms"] for r in results if r["type"] == "valid" and r["allowed"])
     denied_lat = sorted(r["latency_ms"] for r in results if not r["allowed"])
+    valid_gate_lat = sorted(r["gate_latency_ms"] for r in results if r["type"] == "valid" and r["allowed"])
+    denied_gate_lat = sorted(r["gate_latency_ms"] for r in results if not r["allowed"])
 
     warnings: list[str] = []
     if skip_baseline_check:
@@ -678,12 +687,16 @@ def _run_mode(
                 "count": len(valid_lat),
                 "p50": _percentile(valid_lat, 0.50),
                 "p99": _percentile(valid_lat, 0.99),
+                "gate_p50": _percentile(valid_gate_lat, 0.50),
+                "gate_p99": _percentile(valid_gate_lat, 0.99),
                 "max": round(max(valid_lat, default=0.0), 3),
             },
             "adversarial_refused": {
                 "count": len(denied_lat),
                 "p50": _percentile(denied_lat, 0.50),
                 "p99": _percentile(denied_lat, 0.99),
+                "gate_p50": _percentile(denied_gate_lat, 0.50),
+                "gate_p99": _percentile(denied_gate_lat, 0.99),
                 "max": round(max(denied_lat, default=0.0), 3),
             },
         },
