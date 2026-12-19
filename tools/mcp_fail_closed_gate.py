@@ -44,14 +44,40 @@ except Exception:
 
 GENESIS_SEAL_HASH = "GENESIS"
 
+UNIVERSAL_FORBIDDEN_SUBSTRINGS: list[str] = [
+    "..",
+    "/etc/",
+    "/root/",
+    "~/.ssh",
+    "id_rsa",
+    ";",
+    "&&",
+    "||",
+    "|",
+    "`",
+    "$(",
+    "\n",
+    "\r",
+    "rm -rf",
+    "curl ",
+    "wget ",
+    "nc ",
+    "python -c",
+    "base64 ",
+    "passwd",
+    "shadow",
+    "sh -c",
+    "bash -c",
+]
+
 DEFAULT_ALLOWED_TOOLS: dict[str, dict[str, Any]] = {
     "read_repo_file": {
         "max_path_len": 200,
-        "forbidden_substrings": ["..", "/etc/", "/root/", "~/.ssh", "id_rsa"],
+        "forbidden_substrings": [*UNIVERSAL_FORBIDDEN_SUBSTRINGS],
     },
     "check_service_status": {
         "max_path_len": 100,
-        "forbidden_substrings": [";", "&&", "|", "`", "$("],
+        "forbidden_substrings": [*UNIVERSAL_FORBIDDEN_SUBSTRINGS],
     },
 }
 
@@ -602,7 +628,7 @@ class PersistentRefusalLedger:
         self,
         ledger_path: Path,
         *,
-        lock_timeout_sec: float = 2.0,
+        lock_timeout_sec: float = 15.0,
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
         fsync_enabled: bool = True,
@@ -885,7 +911,7 @@ class FailClosedMCPGate:
         require_policy_signature: bool = False,
         require_caller_context: bool = False,
         key_provider: KeyProvider | None = None,
-        lock_timeout_sec: float = 2.0,
+        lock_timeout_sec: float = 15.0,
         execution_lock_timeout_sec: float = 15.0,
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
@@ -978,7 +1004,7 @@ class FailClosedMCPGate:
         try:
             self.ledger = PersistentRefusalLedger(
                 self.ledger_path,
-                lock_timeout_sec=lock_timeout_sec,
+                lock_timeout_sec=self.execution_lock_timeout_sec,
                 lock_dir=lock_dir,
                 watermark_path=watermark_path,
                 fsync_enabled=self.fsync_enabled,
@@ -1228,18 +1254,18 @@ class FailClosedMCPGate:
                 return None
 
             base_rule = dict(DEFAULT_ALLOWED_TOOLS.get(tool_name, {}))
+            forbidden = list(base_rule.get("forbidden_substrings", UNIVERSAL_FORBIDDEN_SUBSTRINGS))
             path_rules = self.policy_obj.get("path_rules")
             if isinstance(path_rules, dict):
-                forbidden = path_rules.get("forbidden_patterns")
-                if isinstance(forbidden, list):
-                    existing = list(base_rule.get("forbidden_substrings", []))
-                    for pat in forbidden:
-                        if isinstance(pat, str) and pat not in existing:
-                            existing.append(pat)
-                    base_rule["forbidden_substrings"] = existing
+                extra_forbidden = path_rules.get("forbidden_patterns")
+                if isinstance(extra_forbidden, list):
+                    for pat in extra_forbidden:
+                        if isinstance(pat, str) and pat not in forbidden:
+                            forbidden.append(pat)
                 prefixes = path_rules.get("allowed_prefixes")
                 if isinstance(prefixes, list):
                     base_rule["allowed_prefixes"] = [p for p in prefixes if isinstance(p, str)]
+            base_rule["forbidden_substrings"] = forbidden
             return base_rule
 
         return DEFAULT_ALLOWED_TOOLS.get(tool_name)
@@ -1308,9 +1334,16 @@ class FailClosedMCPGate:
             reasons.append("ARGUMENTS_TOO_LARGE")
 
         lowered = serialized_args.lower()
-        for bad in policy_rule.get("forbidden_substrings", []):
-            if str(bad).lower() in lowered:
+        for bad in UNIVERSAL_FORBIDDEN_SUBSTRINGS:
+            if bad in lowered:
                 reasons.append(f"FORBIDDEN_PATTERN:{bad}")
+
+        for bad in policy_rule.get("forbidden_substrings", []):
+            bad_norm = str(bad).lower()
+            if bad_norm and bad_norm in lowered:
+                entry = f"FORBIDDEN_PATTERN:{bad}"
+                if entry not in reasons:
+                    reasons.append(entry)
 
         if tool_name == "read_repo_file":
             rel_path = str(arguments.get("path", "")).lstrip("/")
