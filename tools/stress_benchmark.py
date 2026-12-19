@@ -75,6 +75,44 @@ def _summarize_breakdown(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]
     return out
 
 
+def _format_summary_lines(reports: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    for mode, report in reports.items():
+        if not isinstance(report, dict):
+            continue
+        kri = report.get("grc_kri") or {}
+        isr = report.get("impossible_state_reader") or {}
+        tamper = report.get("tamper_probe") or {}
+        lat = ((report.get("latency_ms") or {}).get("valid_allowed")) or {}
+        mix = report.get("mixed_breakdown") or {}
+        winners = ((report.get("contention_diagnostics") or {}).get("winners_per_round")) or {}
+
+        valid_bucket = mix.get("valid") or {}
+        valid_ok = valid_bucket.get("allowed", 0)
+        valid_tot = valid_bucket.get("total", 0)
+
+        zero_w = sum(1 for v in winners.values() if v == 0)
+        leaks = sum(
+            (mix.get(k) or {}).get("allowed", 0)
+            for k in ("policy_violation", "toctou_drift", "replay_race")
+        )
+        artifacts = report.get("artifacts_sha256") or {}
+        sha = next(iter(artifacts.values()), "n/a")[:12]
+
+        lines.append(
+            f"[{mode}] req={report.get('total_mixed_requests')} "
+            f"valid={valid_ok}/{valid_tot} "
+            f"rps={report.get('throughput_req_per_sec')} "
+            f"p50/p99={lat.get('p50')}/{lat.get('p99')}ms "
+            f"leaks={leaks} exc={report.get('unexpected_exceptions')} "
+            f"zero_w={zero_w}/{len(winners)} "
+            f"ISR={isr.get('verdict')}({isr.get('records_analyzed')}) "
+            f"TAMPER={tamper.get('verdict')}:{'PASS' if tamper.get('passed') else 'FAIL'} "
+            f"KRI_ev={kri.get('total_events')} SHA={sha}"
+        )
+    return lines
+
+
 def _hydrate_frozen_baseline(source_root: Path, target_root: Path) -> dict[str, Any]:
     """Copies CERTIFIED_BASELINE artifacts into target_root without bypassing gate checks."""
     copied: list[str] = []
@@ -489,8 +527,6 @@ def _run_mode(
     )
     try:
         with _baseline_check_scope(skip_baseline_check):
-            # 1) Barrier-synchronized contention diagnostic rounds on an isolated gate instance
-            # so UNEXPECTED_SESSION_CALL_COUNT / session drift does not pollute mixed workload state.
             _, contest_invoker = _build_gate_instance(
                 repo_root=repo_root,
                 ledger_path=contest_refusal_ledger,
@@ -530,7 +566,6 @@ def _run_mode(
                 if r["allowed"]:
                     winners_per_round[key] += 1
 
-            # 2) Mixed high-volume adversarial + valid workload on a fresh gate instance
             _, invoker = _build_gate_instance(
                 repo_root=repo_root,
                 ledger_path=refusal_ledger,
@@ -748,6 +783,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Fail with exit code 1 if unexpected exceptions, non-CONSISTENT ledger, or tamper probe failure occur",
     )
     parser.add_argument(
+        "--summary-line",
+        action="store_true",
+        help="Print compact one-line benchmark summary to stderr for logs or posts",
+    )
+    parser.add_argument(
+        "--summary-out",
+        type=Path,
+        default=None,
+        help="Optional path to write the compact one-line benchmark summary",
+    )
+    parser.add_argument(
         "--out-dir",
         type=Path,
         default=REPO_ROOT / "artifacts" / "stress_benchmark",
@@ -778,6 +824,14 @@ def main(argv: list[str] | None = None) -> int:
             strict_violations.extend(_evaluate_strict_violations(mode, mode_summary))
 
     print(json.dumps(reports, indent=2, ensure_ascii=False))
+
+    summary_lines = _format_summary_lines(reports)
+    if args.summary_line:
+        for line in summary_lines:
+            sys.stderr.write(f"SUMMARY {line}\n")
+    if args.summary_out is not None:
+        args.summary_out.parent.mkdir(parents=True, exist_ok=True)
+        args.summary_out.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
 
     if strict_violations:
         sys.stderr.write("STRICT INVARIANT VIOLATIONS:\n")
