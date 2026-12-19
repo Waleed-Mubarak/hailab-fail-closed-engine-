@@ -8,6 +8,7 @@ maintains a persistent hash-chained refusal ledger, and issues Forensic Passport
 from __future__ import annotations
 
 import argparse
+import contextvars
 import copy
 import hashlib
 import hmac
@@ -53,6 +54,11 @@ DEFAULT_ALLOWED_TOOLS: dict[str, dict[str, Any]] = {
         "forbidden_substrings": [";", "&&", "|", "`", "$("],
     },
 }
+
+_ACTIVE_GRANT_CTX: contextvars.ContextVar[tuple[int, str] | None] = contextvars.ContextVar(
+    "hailab_active_grant_ctx",
+    default=None,
+)
 
 
 class UnboundExecutionError(PermissionError):
@@ -807,6 +813,16 @@ def _tool_read_repo_file(args: dict[str, Any], repo_root: Path) -> dict[str, Any
             raise PermissionError("NOT_A_REGULAR_FILE")
 
         max_bytes = args.get("__max_read_bytes")
+        if not isinstance(max_bytes, int) or max_bytes <= 0:
+            active = _ACTIVE_GRANT_CTX.get()
+            if active is not None:
+                gate_obj_id, grant_id = active
+                gate_grants = _GATE_GRANT_LIMITS.get(gate_obj_id)
+                if gate_grants is not None:
+                    limit_val = gate_grants.get(grant_id)
+                    if isinstance(limit_val, int) and limit_val > 0:
+                        max_bytes = limit_val
+
         if isinstance(max_bytes, int) and max_bytes > 0 and st.st_size > max_bytes:
             raise PermissionError("MAX_READ_BYTES_EXCEEDED")
 
@@ -843,6 +859,9 @@ TOOL_HANDLERS: dict[str, Callable[[dict[str, Any], Path], dict[str, Any]]] = {
     "read_repo_file": _tool_read_repo_file,
     "check_service_status": _tool_check_service_status,
 }
+
+_GATE_GRANT_LIMITS_LOCK = threading.Lock()
+_GATE_GRANT_LIMITS: dict[int, dict[str, int | None]] = {}
 
 
 def _derive_strong_key(key_material: bytes) -> bytes:
@@ -1003,8 +1022,14 @@ class FailClosedMCPGate:
         handler: Callable[[dict[str, Any], Path], dict[str, Any]],
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        with self._guard_lock:
+        active = _ACTIVE_GRANT_CTX.get()
+        grant_id = ""
+        if active is not None and active[0] == id(self):
+            grant_id = active[1]
+        if not grant_id:
             grant_id = str(args.get("__grant_id") or "")
+
+        with self._guard_lock:
             grant = self._active_execution_grants.get(grant_id)
             if (
                 not isinstance(grant, dict)
@@ -1019,7 +1044,9 @@ class FailClosedMCPGate:
                 )
             grant["used"] = True
             self._active_execution_grants.pop(grant_id, None)
-        clean_args = {k: v for k, v in args.items() if k != "__grant_id"}
+        clean_args = {
+            k: v for k, v in args.items() if k not in ("__grant_id", "__max_read_bytes")
+        }
         return handler(clean_args, self.repo_root)
 
     def _sync_guarded_executor_policy(self) -> None:
@@ -1478,6 +1505,7 @@ class FailClosedMCPGate:
 
         working_args: dict[str, Any] = json.loads(_canonical_json(arguments))
         grant_id = uuid.uuid4().hex
+        gate_key = id(self)
         try:
             with self._guard_lock:
                 effective_call_no = call_no if call_no is not None else self.session_calls
@@ -1522,16 +1550,24 @@ class FailClosedMCPGate:
                     if isinstance(limits, dict) and isinstance(limits.get("max_read_bytes"), int):
                         max_read_bytes = limits["max_read_bytes"]
 
-            runtime_args: dict[str, Any] = {**working_args, "__grant_id": grant_id}
-            if max_read_bytes is not None:
-                runtime_args["__max_read_bytes"] = max_read_bytes
+            with _GATE_GRANT_LIMITS_LOCK:
+                gate_limits = _GATE_GRANT_LIMITS.setdefault(gate_key, {})
+                gate_limits[grant_id] = max_read_bytes
 
+            ctx_token = _ACTIVE_GRANT_CTX.set((gate_key, grant_id))
             try:
                 guarded_receipt = self.guarded_executor.execute(
                     commitment=single_use_commitment,
-                    runtime_args=runtime_args,
+                    runtime_args=working_args,
                 )
             finally:
+                _ACTIVE_GRANT_CTX.reset(ctx_token)
+                with _GATE_GRANT_LIMITS_LOCK:
+                    gate_limits = _GATE_GRANT_LIMITS.get(gate_key)
+                    if gate_limits is not None:
+                        gate_limits.pop(grant_id, None)
+                        if not gate_limits:
+                            _GATE_GRANT_LIMITS.pop(gate_key, None)
                 with self._guard_lock:
                     grant = self._active_execution_grants.pop(grant_id, None)
                     if isinstance(grant, dict):
