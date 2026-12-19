@@ -12,10 +12,10 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
-import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -337,6 +337,33 @@ def _load_last_execution_seal_unlocked(path: Path) -> tuple[int, str]:
     return prev_seq + 1, prev_hash
 
 
+_SEAL_CHAIN_STATE_LOCK = threading.Lock()
+# (inode, size_bytes, mtime_ns, next_seq, prev_hash)
+_SEAL_CHAIN_CACHE: dict[Path, tuple[int, int, int, int, str]] = {}
+
+
+def _load_last_execution_seal_cached(path: Path) -> tuple[int, str]:
+    resolved = path.resolve()
+    if not resolved.exists():
+        return 0, GENESIS_SEAL_HASH
+    st = resolved.stat()
+    inode = int(st.st_ino)
+    size_bytes = int(st.st_size)
+    mtime_ns = int(st.st_mtime_ns)
+
+    with _SEAL_CHAIN_STATE_LOCK:
+        cached = _SEAL_CHAIN_CACHE.get(resolved)
+        if cached is not None:
+            c_ino, c_size, c_mtime, next_seq, prev_hash = cached
+            if (c_ino, c_size, c_mtime) == (inode, size_bytes, mtime_ns):
+                return next_seq, prev_hash
+
+    next_seq, prev_hash = _load_last_execution_seal_unlocked(resolved)
+    with _SEAL_CHAIN_STATE_LOCK:
+        _SEAL_CHAIN_CACHE[resolved] = (inode, size_bytes, mtime_ns, next_seq, prev_hash)
+    return next_seq, prev_hash
+
+
 def _build_binding_payload(
     *,
     commitment_id: str,
@@ -455,12 +482,14 @@ def _append_execution_seal_record(
     record: dict[str, Any],
     *,
     lock_timeout_sec: float = 15.0,
+    fsync_enabled: bool = True,
 ) -> dict[str, Any]:
     path = Path(execution_ledger_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     effective_timeout = max(0.1, float(lock_timeout_sec))
+    resolved = path.resolve()
     with exclusive_ledger_lock(path, timeout_sec=effective_timeout):
-        seal_seq, prev_seal_hash = _load_last_execution_seal_unlocked(path)
+        seal_seq, prev_seal_hash = _load_last_execution_seal_cached(resolved)
         enriched = dict(record)
         enriched["seal_seq"] = seal_seq
         enriched["prev_seal_hash"] = prev_seal_hash
@@ -469,10 +498,21 @@ def _append_execution_seal_record(
             prev_seal_hash=prev_seal_hash,
             seal_seq=seal_seq,
         )
+        encoded = json.dumps(enriched, ensure_ascii=False) + "\n"
         with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(enriched, ensure_ascii=False) + "\n")
+            f.write(encoded)
             f.flush()
-            os.fsync(f.fileno())
+            if fsync_enabled:
+                os.fsync(f.fileno())
+            st_after = os.fstat(f.fileno())
+        with _SEAL_CHAIN_STATE_LOCK:
+            _SEAL_CHAIN_CACHE[resolved] = (
+                int(st_after.st_ino),
+                int(st_after.st_size),
+                int(st_after.st_mtime_ns),
+                seal_seq + 1,
+                enriched["seal_hash"],
+            )
         return enriched
 
 
@@ -558,10 +598,12 @@ class PersistentRefusalLedger:
         lock_timeout_sec: float = 2.0,
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
+        fsync_enabled: bool = True,
     ) -> None:
         self.ledger_path = Path(ledger_path)
         self.lock_timeout_sec = lock_timeout_sec
         self.lock_dir = lock_dir
+        self.fsync_enabled = fsync_enabled
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         self.identity_guard = MonotonicLedgerGuard(
             self.ledger_path,
@@ -681,8 +723,6 @@ class PersistentRefusalLedger:
             timeout_sec=self.lock_timeout_sec,
             lock_dir=self.lock_dir,
         ):
-            self._load_existing_unlocked()
-
             seq = len(self.records)
             prev_hash = self._last_hash()
             receipt_type = "ZEROIZATION_RECEIPT" if zeroized else "REFUSAL_RECEIPT"
@@ -707,7 +747,8 @@ class PersistentRefusalLedger:
             with self.ledger_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 f.flush()
-                os.fsync(f.fileno())
+                if self.fsync_enabled:
+                    os.fsync(f.fileno())
 
             self.records.append(record)
             new_seq = len(self.records)
@@ -738,19 +779,54 @@ class PersistentRefusalLedger:
 
 
 def _tool_read_repo_file(args: dict[str, Any], repo_root: Path) -> dict[str, Any]:
-    rel_path = str(args.get("path", ""))
+    rel_path = str(args.get("path", "")).lstrip("/")
+    if not rel_path:
+        raise ValueError("EMPTY_PATH")
+
     resolved_root = repo_root.resolve()
     target = (resolved_root / rel_path).resolve()
     if resolved_root not in target.parents and target != resolved_root:
         raise PermissionError("PATH_OUTSIDE_REPO_ROOT")
-    if not target.exists() or not target.is_file():
-        raise FileNotFoundError("FILE_NOT_FOUND")
-    content = target.read_text(encoding="utf-8", errors="replace")
-    return {
-        "path": target.relative_to(resolved_root).as_posix(),
-        "bytes": len(content.encode("utf-8")),
-        "preview": content[:300],
-    }
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError("FILE_NOT_FOUND") from exc
+    except OSError as exc:
+        raise PermissionError(f"UNSAFE_FILE_OPEN:{exc.errno}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError("NOT_A_REGULAR_FILE")
+
+        max_bytes = args.get("__max_read_bytes")
+        if isinstance(max_bytes, int) and max_bytes > 0 and st.st_size > max_bytes:
+            raise PermissionError("MAX_READ_BYTES_EXCEEDED")
+
+        chunks: list[bytes] = []
+        remaining = max_bytes if isinstance(max_bytes, int) and max_bytes > 0 else None
+        while True:
+            to_read = 65536 if remaining is None else min(65536, remaining)
+            if to_read <= 0:
+                break
+            data = os.read(fd, to_read)
+            if not data:
+                break
+            chunks.append(data)
+            if remaining is not None:
+                remaining -= len(data)
+
+        raw = b"".join(chunks)
+        content = raw.decode("utf-8", errors="replace")
+        return {
+            "path": target.relative_to(resolved_root).as_posix(),
+            "bytes": int(st.st_size),
+            "preview": content[:300],
+        }
+    finally:
+        os.close(fd)
 
 
 def _tool_check_service_status(args: dict[str, Any], _repo_root: Path) -> dict[str, Any]:
@@ -791,6 +867,7 @@ class FailClosedMCPGate:
         watermark_path: Path | None = None,
         session_id: str | None = None,
         baseline_cache_ttl_sec: float = 0.25,
+        fsync_enabled: bool = True,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.ledger_path = Path(ledger_path)
@@ -810,6 +887,7 @@ class FailClosedMCPGate:
             float(execution_lock_timeout_sec),
         )
         self.baseline_cache_ttl_sec = max(0.0, float(baseline_cache_ttl_sec))
+        self.fsync_enabled = bool(fsync_enabled)
 
         self.ledger: PersistentRefusalLedger | None = None
         self.ledger_corrupted = False
@@ -832,8 +910,11 @@ class FailClosedMCPGate:
         self._guard_lock = threading.RLock()
         self._passport_lock = threading.Lock()
         self._consumed_commitment_ids: set[str] = set()
-        self._active_execution_grant: dict[str, Any] | None = None
-        self._baseline_cache: tuple[float, dict[str, Any]] | None = None
+        self._active_execution_grants: dict[str, dict[str, Any]] = {}
+        self._baseline_cache: tuple[int, dict[str, Any]] | None = None
+        self._last_passport_records_len = -1
+        self._last_passport_verified = False
+        self._last_passport_sha256 = ""
 
         self._validate_ledger_path_isolation()
 
@@ -876,6 +957,7 @@ class FailClosedMCPGate:
                 lock_timeout_sec=lock_timeout_sec,
                 lock_dir=lock_dir,
                 watermark_path=watermark_path,
+                fsync_enabled=self.fsync_enabled,
             )
         except (ValueError, LedgerLockError, LedgerIdentityError) as exc:
             self.ledger_corrupted = True
@@ -887,15 +969,14 @@ class FailClosedMCPGate:
     def _inspect_baseline_cached(self) -> dict[str, Any]:
         if self.baseline_cache_ttl_sec <= 0.0:
             return inspect_frozen_baseline(self.repo_root)
-        now = time.monotonic()
         with self._guard_lock:
             if self._baseline_cache is not None:
-                cached_at, cached_status = self._baseline_cache
-                if (now - cached_at) < self.baseline_cache_ttl_sec:
+                cached_call, cached_status = self._baseline_cache
+                if (self.session_calls - cached_call) < 4:
                     return cached_status
         status = inspect_frozen_baseline(self.repo_root)
         with self._guard_lock:
-            self._baseline_cache = (now, status)
+            self._baseline_cache = (self.session_calls, status)
         return status
 
     def _validate_ledger_path_isolation(self) -> None:
@@ -918,7 +999,8 @@ class FailClosedMCPGate:
         args: dict[str, Any],
     ) -> dict[str, Any]:
         with self._guard_lock:
-            grant = self._active_execution_grant
+            grant_id = str(args.get("__grant_id") or "")
+            grant = self._active_execution_grants.get(grant_id)
             if (
                 not isinstance(grant, dict)
                 or grant.get("tool_name") != tool_name
@@ -931,8 +1013,9 @@ class FailClosedMCPGate:
                     f"Direct or unbound invocation of tool '{tool_name}' outside active gate grant is forbidden",
                 )
             grant["used"] = True
-            self._active_execution_grant = None
-        return handler(args, self.repo_root)
+            self._active_execution_grants.pop(grant_id, None)
+        clean_args = {k: v for k, v in args.items() if k != "__grant_id"}
+        return handler(clean_args, self.repo_root)
 
     def _sync_guarded_executor_policy(self) -> None:
         allowed_tools = (
@@ -1134,6 +1217,8 @@ class FailClosedMCPGate:
         tool_name: str,
         arguments: dict[str, Any],
         caller: dict[str, Any] | None = None,
+        *,
+        session_calls_snapshot: int | None = None,
     ) -> list[str]:
         reasons: list[str] = []
 
@@ -1176,7 +1261,8 @@ class FailClosedMCPGate:
             limits = self.policy_obj.get("execution_limits")
             if isinstance(limits, dict):
                 max_calls = limits.get("max_calls_per_session")
-                if isinstance(max_calls, int) and self.session_calls >= max_calls:
+                observed_calls = self.session_calls if session_calls_snapshot is None else session_calls_snapshot
+                if isinstance(max_calls, int) and observed_calls > max_calls:
                     reasons.append("MAX_CALLS_PER_SESSION_EXCEEDED")
 
         policy_rule = self._tool_rules(tool_name)
@@ -1292,35 +1378,41 @@ class FailClosedMCPGate:
 
         with self._passport_lock:
             records_snapshot = list(self.ledger.records)
-            passport_doc = build_forensic_passport(
-                repo_root=self.repo_root,
-                ephemeral_payload={"records": records_snapshot},
-                bundle_manifest={
-                    "gate": "mcp_fail_closed_gate.v1",
-                    "tool": tool_name,
-                    "policy_sha256": self.policy_sha256,
-                    "policy_verified": self.policy_verified,
-                    "caller_context_sha256": caller_context_sha256,
-                },
-                verification_summary={
-                    "decision": "FAIL_CLOSED_REFUSED",
-                    "reasons": reasons,
-                    "policy_sha256": self.policy_sha256,
-                    "policy_verified": self.policy_verified,
-                    "caller_context_sha256": caller_context_sha256,
-                },
-                witness_key=passport_key,
-            )
-            self.passport_out.parent.mkdir(parents=True, exist_ok=True)
-            self.passport_out.write_text(
-                json.dumps(passport_doc, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            report = verify_forensic_passport(
-                passport_doc,
-                witness_key=passport_key,
-                live_repo_root=self.repo_root,
-            )
+            if len(records_snapshot) != self._last_passport_records_len:
+                passport_doc = build_forensic_passport(
+                    repo_root=self.repo_root,
+                    ephemeral_payload={"records": records_snapshot},
+                    bundle_manifest={
+                        "gate": "mcp_fail_closed_gate.v1",
+                        "tool": tool_name,
+                        "policy_sha256": self.policy_sha256,
+                        "policy_verified": self.policy_verified,
+                        "caller_context_sha256": caller_context_sha256,
+                    },
+                    verification_summary={
+                        "decision": "FAIL_CLOSED_REFUSED",
+                        "reasons": reasons,
+                        "policy_sha256": self.policy_sha256,
+                        "policy_verified": self.policy_verified,
+                        "caller_context_sha256": caller_context_sha256,
+                    },
+                    witness_key=passport_key,
+                )
+                self.passport_out.parent.mkdir(parents=True, exist_ok=True)
+                self.passport_out.write_text(
+                    json.dumps(passport_doc, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                report = verify_forensic_passport(
+                    passport_doc,
+                    witness_key=passport_key,
+                    live_repo_root=self.repo_root,
+                )
+                self._last_passport_records_len = len(records_snapshot)
+                self._last_passport_verified = bool(report.valid)
+                self._last_passport_sha256 = passport_doc["seal"]["passport_sha256"]
+            passport_sha256 = self._last_passport_sha256
+            passport_verified = self._last_passport_verified
 
         if should_zeroize:
             _zeroize_mutable_dict(arguments)
@@ -1339,8 +1431,8 @@ class FailClosedMCPGate:
                     "refusal_seq": record["seq"],
                     "receipt_hash": record["receipt_hash"],
                     "passport_file": str(self.passport_out),
-                    "passport_sha256": passport_doc["seal"]["passport_sha256"],
-                    "passport_verified": report.valid,
+                    "passport_sha256": passport_sha256,
+                    "passport_verified": passport_verified,
                 },
             },
         }
@@ -1380,6 +1472,7 @@ class FailClosedMCPGate:
             )
 
         working_args: dict[str, Any] = json.loads(_canonical_json(arguments))
+        grant_id = uuid.uuid4().hex
         try:
             with self._guard_lock:
                 effective_call_no = call_no if call_no is not None else self.session_calls
@@ -1408,34 +1501,46 @@ class FailClosedMCPGate:
                     args=working_args,
                 )
                 grant_token = uuid.uuid4().hex
-                self._active_execution_grant = {
+                self._active_execution_grants[grant_id] = {
                     "token": grant_token,
                     "tool_name": tool_name,
                     "session_id": self.session_id,
                     "commitment_id": cid,
                     "used": False,
                 }
-                try:
-                    guarded_receipt = self.guarded_executor.execute(
-                        commitment=single_use_commitment,
-                        runtime_args=working_args,
-                    )
-                finally:
-                    if isinstance(self._active_execution_grant, dict):
-                        self._active_execution_grant["used"] = True
-                        self._active_execution_grant["token"] = None
-                    self._active_execution_grant = None
-
-                if not guarded_receipt.allowed:
-                    proof_mac = getattr(guarded_receipt.refusal_record, "proof_mac", None)
-                    raise UnboundExecutionError(
-                        f"GUARDED_EXECUTION_REFUSED:{guarded_receipt.reason_code}",
-                        f"GuardedToolExecutor refused execution ({guarded_receipt.reason_code}) [proof_mac={proof_mac}]",
-                    )
                 self._consumed_commitment_ids.add(cid)
                 self.bound_execution_calls = next_bound_call
-                assert isinstance(guarded_receipt.result, dict)
-                result = guarded_receipt.result
+
+                max_read_bytes: int | None = None
+                if tool_name == "read_repo_file" and isinstance(self.policy_obj, dict):
+                    limits = self.policy_obj.get("execution_limits")
+                    if isinstance(limits, dict) and isinstance(limits.get("max_read_bytes"), int):
+                        max_read_bytes = limits["max_read_bytes"]
+
+            runtime_args: dict[str, Any] = {**working_args, "__grant_id": grant_id}
+            if max_read_bytes is not None:
+                runtime_args["__max_read_bytes"] = max_read_bytes
+
+            try:
+                guarded_receipt = self.guarded_executor.execute(
+                    commitment=single_use_commitment,
+                    runtime_args=runtime_args,
+                )
+            finally:
+                with self._guard_lock:
+                    grant = self._active_execution_grants.pop(grant_id, None)
+                    if isinstance(grant, dict):
+                        grant["used"] = True
+                        grant["token"] = None
+
+            if not guarded_receipt.allowed:
+                proof_mac = getattr(guarded_receipt.refusal_record, "proof_mac", None)
+                raise UnboundExecutionError(
+                    f"GUARDED_EXECUTION_REFUSED:{guarded_receipt.reason_code}",
+                    f"GuardedToolExecutor refused execution ({guarded_receipt.reason_code}) [proof_mac={proof_mac}]",
+                )
+            assert isinstance(guarded_receipt.result, dict)
+            result = guarded_receipt.result
 
             execution_seal = _compute_execution_seal(
                 key_provider=self.key_provider,
@@ -1471,6 +1576,7 @@ class FailClosedMCPGate:
                     self.execution_ledger_path,
                     seal_record,
                     lock_timeout_sec=self.execution_lock_timeout_sec,
+                    fsync_enabled=self.fsync_enabled,
                 )
                 chained_meta = {
                     "seal_seq": persisted_rec["seal_seq"],
@@ -1533,10 +1639,6 @@ class FailClosedMCPGate:
         raw_caller = params.get("caller") if "caller" in params else params.get("caller_context")
         caller_summary, caller_ctx_hash = _normalize_caller_context(raw_caller)
 
-        with self._guard_lock:
-            self.session_calls += 1
-            call_no = self.session_calls
-
         if "witness_commitment" in params:
             return self._refusal_response(
                 msg_id=msg_id,
@@ -1559,36 +1661,68 @@ class FailClosedMCPGate:
                 caller_context_sha256=None,
             )
 
-        reasons = self._evaluate_request(tool_name, arguments, caller=caller_summary)
+        with self._guard_lock:
+            if isinstance(self.policy_obj, dict):
+                limits = self.policy_obj.get("execution_limits")
+                max_calls = limits.get("max_calls_per_session") if isinstance(limits, dict) else None
+                if isinstance(max_calls, int) and self.session_calls >= max_calls:
+                    return self._refusal_response(
+                        msg_id=msg_id,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        reasons=["MAX_CALLS_PER_SESSION_EXCEEDED"],
+                        zeroize_after_record=True,
+                        caller=caller_summary,
+                        caller_context_sha256=caller_ctx_hash,
+                    )
+            self.session_calls += 1
+            call_no = self.session_calls
 
-        if reasons:
-            return self._refusal_response(
-                msg_id=msg_id,
-                tool_name=tool_name,
-                arguments=arguments,
-                reasons=reasons,
-                zeroize_after_record=True,
+            reasons = self._evaluate_request(
+                tool_name,
+                arguments,
                 caller=caller_summary,
-                caller_context_sha256=caller_ctx_hash,
+                session_calls_snapshot=call_no,
             )
+            if reasons:
+                return self._refusal_response(
+                    msg_id=msg_id,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    reasons=reasons,
+                    zeroize_after_record=True,
+                    caller=caller_summary,
+                    caller_context_sha256=caller_ctx_hash,
+                )
 
-        handler = TOOL_HANDLERS.get(tool_name)
-        if handler is None:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "error": {"code": -32602, "message": f"No handler for tool: {tool_name}"},
-            }
+            handler = TOOL_HANDLERS.get(tool_name)
+            if handler is None:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32602, "message": f"No handler for tool: {tool_name}"},
+                }
 
-        assert self.witness_ledger is not None
-        try:
-            with self._guard_lock:
+            assert self.witness_ledger is not None
+            try:
                 commitment = self.witness_ledger.issue_commitment(
                     tool_name=tool_name,
                     arguments=arguments,
                     policy_sha256=self.policy_sha256,
                     session_calls=call_no,
                 )
+            except WitnessCommitmentError as exc:
+                return self._refusal_response(
+                    msg_id=msg_id,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    reasons=[f"WITNESS_COMMITMENT_FAILED:{exc}"],
+                    zeroize_after_record=True,
+                    caller=caller_summary,
+                    caller_context_sha256=caller_ctx_hash,
+                )
+
+        try:
             enriched_result = self._execute_bound_tool(
                 tool_name=tool_name,
                 arguments=arguments,
@@ -1667,6 +1801,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional external KMS/HSM command invoked with '--purpose <name>' and hex payload on stdin",
     )
+    parser.add_argument(
+        "--no-fsync",
+        action="store_true",
+        help="Skip os.fsync on ledger appends (faster benchmarks; weaker crash durability)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1697,6 +1836,7 @@ def main(argv: list[str] | None = None) -> int:
         require_caller_context=args.require_caller_context,
         key_provider=provider,
         execution_lock_timeout_sec=args.execution_lock_timeout,
+        fsync_enabled=not args.no_fsync,
     )
 
     for raw_line in sys.stdin:
