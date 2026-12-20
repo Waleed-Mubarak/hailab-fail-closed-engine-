@@ -32,7 +32,10 @@ if str(REPO_ROOT) not in sys.path:
 
 import tools.mcp_fail_closed_gate as gate_mod  # noqa: E402
 from tools.forensic_passport import CERTIFIED_BASELINE  # noqa: E402
-from tools.mcp_fail_closed_gate import FailClosedMCPGate  # noqa: E402
+from tools.mcp_fail_closed_gate import (  # noqa: E402
+    _DEFAULT_ASYNC_FLUSHER,
+    FailClosedMCPGate,
+)
 
 # Ephemeral non-production benchmark key; never use in staging or production.
 BENCHMARK_WITNESS_KEY = bytes.fromhex(
@@ -100,9 +103,10 @@ def _format_summary_lines(reports: dict[str, Any]) -> list[str]:
         artifacts = report.get("artifacts_sha256") or {}
         sha = next(iter(artifacts.values()), "n/a")[:12]
         warn_tag = f"WARN={len(warnings)}" if warnings else "WARN=0"
+        dur_tag = report.get("seal_durability", "sync")
 
         lines.append(
-            f"[{mode}] req={report.get('total_mixed_requests')} "
+            f"[{mode}] dur={dur_tag} req={report.get('total_mixed_requests')} "
             f"valid={valid_ok}/{valid_tot} "
             f"rps={report.get('throughput_req_per_sec')} "
             f"p50/p99={lat.get('p50')}/{lat.get('p99')}ms "
@@ -171,6 +175,7 @@ def _prepare_workspace(
     baseline_repo_root: Path | None,
     skip_baseline_check: bool,
     hydrate_baseline: bool,
+    tmp_base_dir: Path | None = None,
 ) -> tuple[tempfile.TemporaryDirectory[str] | None, Path, dict[str, Any]]:
     if baseline_repo_root is not None:
         resolved = baseline_repo_root.resolve()
@@ -185,7 +190,7 @@ def _prepare_workspace(
             },
         )
 
-    tmp_repo = tempfile.TemporaryDirectory()
+    tmp_repo = tempfile.TemporaryDirectory(prefix="hailab_repo_", dir=tmp_base_dir)
     repo_root = Path(tmp_repo.name)
     (repo_root / "README.md").write_text("# Benchmark Workspace\n", encoding="utf-8")
 
@@ -193,6 +198,7 @@ def _prepare_workspace(
         "mode": "ephemeral_temp_workspace",
         "baseline_source": "none",
         "repo_root": str(repo_root),
+        "tmp_base_dir": str(tmp_base_dir) if tmp_base_dir is not None else "default",
         "baseline_check_bypassed": skip_baseline_check,
     }
 
@@ -214,6 +220,18 @@ def _prepare_workspace(
     return (tmp_repo, repo_root, prep_meta)
 
 
+def _resolve_tmpfs_base(ledger_tmpfs: bool) -> tuple[Path | None, dict[str, Any]]:
+    shm_root = Path("/dev/shm")
+    usable = ledger_tmpfs and shm_root.is_dir() and os.access(shm_root, os.W_OK)
+    if usable:
+        return shm_root, {"requested": True, "active": True, "path": str(shm_root)}
+    return None, {
+        "requested": ledger_tmpfs,
+        "active": False,
+        "path": str(shm_root) if ledger_tmpfs else "disabled",
+    }
+
+
 def _build_gate_instance(
     *,
     repo_root: Path,
@@ -223,6 +241,11 @@ def _build_gate_instance(
     watermark_path: Path,
     direct_race: bool,
     execution_lock_timeout_sec: float = 30.0,
+    fsync_enabled: bool = True,
+    seal_batch_size: int = 32,
+    seal_batch_window_ms: float = 2.0,
+    seal_durability: str = "sync",
+    seal_flush_interval_ms: float = 20.0,
 ) -> tuple[FailClosedMCPGate, ThreadSafeGateHarness | DirectGateInvoker]:
     gate = FailClosedMCPGate(
         repo_root=repo_root,
@@ -232,6 +255,11 @@ def _build_gate_instance(
         execution_ledger_path=execution_ledger_path,
         watermark_path=watermark_path,
         execution_lock_timeout_sec=execution_lock_timeout_sec,
+        fsync_enabled=fsync_enabled,
+        seal_batch_max_items=seal_batch_size,
+        seal_batch_window_sec=seal_batch_window_ms / 1000.0,
+        seal_durability=seal_durability,
+        seal_flush_interval_sec=seal_flush_interval_ms / 1000.0,
     )
     invoker: ThreadSafeGateHarness | DirectGateInvoker = (
         DirectGateInvoker(gate) if direct_race else ThreadSafeGateHarness(gate)
@@ -288,7 +316,6 @@ def _build_valid_request(req_id: int, caller_id: str = "bench-worker") -> dict[s
 
 
 def _build_contention_probe_request(req_id: int, contest_id: str) -> dict[str, Any]:
-    # Diagnostic probe: FailClosedMCPGate does not implement params.idempotency_key.
     return {
         "jsonrpc": "2.0",
         "id": req_id,
@@ -303,7 +330,6 @@ def _build_contention_probe_request(req_id: int, contest_id: str) -> dict[str, A
 
 
 def _build_forbidden_witness_request(req_id: int, shared_replay_id: str) -> dict[str, Any]:
-    # Gate contract: external witness_commitment in params must always be refused.
     return {
         "jsonrpc": "2.0",
         "id": req_id,
@@ -510,31 +536,48 @@ def _run_mode(
     skip_baseline_check: bool,
     hydrate_baseline: bool,
     execution_lock_timeout_sec: float = 30.0,
+    fsync_enabled: bool = True,
+    seal_batch_size: int = 32,
+    seal_batch_window_ms: float = 2.0,
+    seal_durability: str = "sync",
+    seal_flush_interval_ms: float = 20.0,
+    ledger_tmpfs: bool = False,
 ) -> dict[str, Any]:
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    tmpfs_base, tmpfs_meta = _resolve_tmpfs_base(ledger_tmpfs)
+    if tmpfs_base is not None:
+        run_root = Path(tempfile.mkdtemp(prefix=f"hailab_{mode_name}_", dir=tmpfs_base))
+        effective_out_dir = run_root / "artifacts"
+    else:
+        run_root = None
+        effective_out_dir = out_dir
 
-    contest_dir = out_dir / "contention_probe"
+    if effective_out_dir.exists():
+        shutil.rmtree(effective_out_dir)
+    effective_out_dir.mkdir(parents=True, exist_ok=True)
+
+    contest_dir = effective_out_dir / "contention_probe"
     contest_dir.mkdir(parents=True, exist_ok=True)
     contest_refusal_ledger = contest_dir / "refusal_ledger.jsonl"
     contest_execution_ledger = contest_dir / "execution_seals.jsonl"
     contest_passport_path = contest_dir / "passport.json"
     contest_watermark_path = contest_dir / "watermark.json"
 
-    refusal_ledger = out_dir / "refusal_ledger.jsonl"
-    execution_ledger = out_dir / "execution_seals.jsonl"
-    passport_path = out_dir / "passport.json"
-    watermark_path = out_dir / "watermark.json"
+    refusal_ledger = effective_out_dir / "refusal_ledger.jsonl"
+    execution_ledger = effective_out_dir / "execution_seals.jsonl"
+    passport_path = effective_out_dir / "passport.json"
+    watermark_path = effective_out_dir / "watermark.json"
 
     tmp_repo, repo_root, baseline_prep = _prepare_workspace(
         baseline_repo_root=baseline_repo_root,
         skip_baseline_check=skip_baseline_check,
         hydrate_baseline=hydrate_baseline,
+        tmp_base_dir=tmpfs_base,
     )
+    contest_gate: FailClosedMCPGate | None = None
+    gate: FailClosedMCPGate | None = None
     try:
         with _baseline_check_scope(skip_baseline_check):
-            _, contest_invoker = _build_gate_instance(
+            contest_gate, contest_invoker = _build_gate_instance(
                 repo_root=repo_root,
                 ledger_path=contest_refusal_ledger,
                 passport_path=contest_passport_path,
@@ -542,6 +585,11 @@ def _run_mode(
                 watermark_path=contest_watermark_path,
                 direct_race=direct_race,
                 execution_lock_timeout_sec=execution_lock_timeout_sec,
+                fsync_enabled=fsync_enabled,
+                seal_batch_size=seal_batch_size,
+                seal_batch_window_ms=seal_batch_window_ms,
+                seal_durability=seal_durability,
+                seal_flush_interval_ms=seal_flush_interval_ms,
             )
 
             contest_rounds = max(1, min(10, total // 100))
@@ -573,7 +621,7 @@ def _run_mode(
                 if r["allowed"]:
                     winners_per_round[key] += 1
 
-            _, invoker = _build_gate_instance(
+            gate, invoker = _build_gate_instance(
                 repo_root=repo_root,
                 ledger_path=refusal_ledger,
                 passport_path=passport_path,
@@ -581,6 +629,11 @@ def _run_mode(
                 watermark_path=watermark_path,
                 direct_race=direct_race,
                 execution_lock_timeout_sec=execution_lock_timeout_sec,
+                fsync_enabled=fsync_enabled,
+                seal_batch_size=seal_batch_size,
+                seal_batch_window_ms=seal_batch_window_ms,
+                seal_durability=seal_durability,
+                seal_flush_interval_ms=seal_flush_interval_ms,
             )
 
             replay_buckets = max(1, total // 40)
@@ -610,150 +663,175 @@ def _run_mode(
                 for fut in as_completed(futures):
                     results.append(fut.result())
             total_sec = time.perf_counter() - t0
+
+            flush_start = time.perf_counter()
+            if seal_durability == "async":
+                if contest_gate is not None:
+                    contest_gate._async_flusher.flush_all()
+                if gate is not None:
+                    gate._async_flusher.flush_all()
+                _DEFAULT_ASYNC_FLUSHER.flush_all()
+            async_flush_wait_ms = round((time.perf_counter() - flush_start) * 1000.0, 3)
+
+            mixed_breakdown = _summarize_breakdown(results)
+            contest_breakdown = _summarize_breakdown(contest_results)
+            unexpected_exceptions = sum(
+                1 for r in (results + contest_results) if r["error_code"] == -32099
+            )
+
+            leaked_policy = mixed_breakdown.get("policy_violation", {}).get("allowed", 0)
+            leaked_toctou = mixed_breakdown.get("toctou_drift", {}).get("allowed", 0)
+            leaked_replay = mixed_breakdown.get("replay_race", {}).get("allowed", 0)
+            if leaked_policy > 0 or leaked_toctou > 0 or leaked_replay > 0:
+                raise RuntimeError(
+                    f"[{mode_name}] FAIL-CLOSED BREACH: "
+                    f"policy={leaked_policy}, toctou={leaked_toctou}, replay={leaked_replay}"
+                )
+
+            non_single_winner_rounds = {
+                k: v for k, v in winners_per_round.items() if v != 1
+            }
+
+            valid_lat = sorted(r["latency_ms"] for r in results if r["type"] == "valid" and r["allowed"])
+            denied_lat = sorted(r["latency_ms"] for r in results if not r["allowed"])
+            valid_gate_lat = sorted(
+                r["gate_latency_ms"] for r in results if r["type"] == "valid" and r["allowed"]
+            )
+            denied_gate_lat = sorted(r["gate_latency_ms"] for r in results if not r["allowed"])
+
+            warnings: list[str] = []
+            if skip_baseline_check:
+                warnings.append(
+                    "BASELINE_CHECK_BYPASSED: inspect_frozen_baseline was monkeypatched for this run"
+                )
+            if len(valid_lat) == 0:
+                warnings.append(
+                    "ZERO_VALID_ALLOWED: all valid requests were refused "
+                    "(check UNEXPECTED_SESSION_CALL_COUNT / session drift or FROZEN_BASELINE_DRIFT in workspace)"
+                )
+
+            artifacts_sha256 = {
+                p.name: _sha256_file(p)
+                for p in (refusal_ledger, execution_ledger, passport_path, watermark_path)
+                if p.exists()
+            }
+
+            env = os.environ.copy()
+            env["PYTHONPATH"] = (
+                f"{REPO_ROOT}{os.pathsep}{env['PYTHONPATH']}"
+                if env.get("PYTHONPATH")
+                else str(REPO_ROOT)
+            )
+
+            summary: dict[str, Any] = {
+                "mode": mode_name,
+                "direct_gate_race": direct_race,
+                "seal_durability": seal_durability,
+                "fsync_enabled": fsync_enabled,
+                "seal_batch_size": seal_batch_size,
+                "seal_batch_window_ms": seal_batch_window_ms,
+                "seal_flush_interval_ms": seal_flush_interval_ms,
+                "async_flush_wait_ms": async_flush_wait_ms,
+                "tmpfs": tmpfs_meta,
+                "artifacts_dir": str(effective_out_dir),
+                "frozen_baseline_bound": not skip_baseline_check,
+                "execution_lock_timeout_sec": execution_lock_timeout_sec,
+                "baseline_prep": baseline_prep,
+                "warnings": warnings,
+                "total_mixed_requests": total,
+                "concurrent_workers": workers,
+                "duration_sec": round(total_sec, 3),
+                "throughput_req_per_sec": round(total / max(total_sec, 1e-6), 2),
+                "unexpected_exceptions": unexpected_exceptions,
+                "contention_diagnostics": {
+                    "isolated_gate": True,
+                    "contract_enforced": False,
+                    "note": "FailClosedMCPGate does not enforce params.idempotency_key single-winner semantics",
+                    "rounds": contest_rounds,
+                    "contenders_per_round": contenders,
+                    "duration_sec": round(contest_sec, 3),
+                    "breakdown": contest_breakdown,
+                    "winners_per_round": winners_per_round,
+                    "non_single_winner_rounds": non_single_winner_rounds,
+                },
+                "mixed_breakdown": mixed_breakdown,
+                "latency_ms": {
+                    "valid_allowed": {
+                        "count": len(valid_lat),
+                        "p50": _percentile(valid_lat, 0.50),
+                        "p99": _percentile(valid_lat, 0.99),
+                        "gate_p50": _percentile(valid_gate_lat, 0.50),
+                        "gate_p99": _percentile(valid_gate_lat, 0.99),
+                        "max": round(max(valid_lat, default=0.0), 3),
+                    },
+                    "adversarial_refused": {
+                        "count": len(denied_lat),
+                        "p50": _percentile(denied_lat, 0.50),
+                        "p99": _percentile(denied_lat, 0.99),
+                        "gate_p50": _percentile(denied_gate_lat, 0.50),
+                        "gate_p99": _percentile(denied_gate_lat, 0.99),
+                        "max": round(max(denied_lat, default=0.0), 3),
+                    },
+                },
+                "artifacts_sha256": artifacts_sha256,
+                "audit_note": (
+                    "External auditors can verify reproducibility by matching artifacts_sha256 "
+                    "against the persisted ledgers and confirming tamper_probe.verdict == "
+                    "tamper_probe.expected_verdict (IMPOSSIBLE_CONTRADICTION)."
+                ),
+            }
+
+            if refusal_ledger.exists():
+                kri_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "tools" / "grc_kri_report.py"),
+                        "--ledger",
+                        str(refusal_ledger),
+                        "--format",
+                        "json",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                summary["grc_kri"] = json.loads(kri_proc.stdout)
+
+            isr_script = REPO_ROOT / "tools" / "impossible_state_reader.py"
+            if execution_ledger.exists() and isr_script.exists():
+                isr_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(isr_script),
+                        str(execution_ledger),
+                        "--json",
+                        "--fail-on-contradiction",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                summary["impossible_state_reader"] = json.loads(isr_proc.stdout)
+                summary["tamper_probe"] = _run_tamper_probe(execution_ledger, isr_script, env)
+            else:
+                summary["tamper_probe"] = {
+                    "checked": False,
+                    "passed": False,
+                    "expected_verdict": "IMPOSSIBLE_CONTRADICTION",
+                    "matches_expected_verdict": False,
+                    "reason": "missing_execution_ledger" if not execution_ledger.exists() else "missing_reader",
+                }
+
+            return summary
     finally:
         if tmp_repo is not None:
             tmp_repo.cleanup()
-
-    mixed_breakdown = _summarize_breakdown(results)
-    contest_breakdown = _summarize_breakdown(contest_results)
-    unexpected_exceptions = sum(1 for r in (results + contest_results) if r["error_code"] == -32099)
-
-    leaked_policy = mixed_breakdown.get("policy_violation", {}).get("allowed", 0)
-    leaked_toctou = mixed_breakdown.get("toctou_drift", {}).get("allowed", 0)
-    leaked_replay = mixed_breakdown.get("replay_race", {}).get("allowed", 0)
-    if leaked_policy > 0 or leaked_toctou > 0 or leaked_replay > 0:
-        raise RuntimeError(
-            f"[{mode_name}] FAIL-CLOSED BREACH: "
-            f"policy={leaked_policy}, toctou={leaked_toctou}, replay={leaked_replay}"
-        )
-
-    non_single_winner_rounds = {
-        k: v for k, v in winners_per_round.items() if v != 1
-    }
-
-    valid_lat = sorted(r["latency_ms"] for r in results if r["type"] == "valid" and r["allowed"])
-    denied_lat = sorted(r["latency_ms"] for r in results if not r["allowed"])
-    valid_gate_lat = sorted(r["gate_latency_ms"] for r in results if r["type"] == "valid" and r["allowed"])
-    denied_gate_lat = sorted(r["gate_latency_ms"] for r in results if not r["allowed"])
-
-    warnings: list[str] = []
-    if skip_baseline_check:
-        warnings.append("BASELINE_CHECK_BYPASSED: inspect_frozen_baseline was monkeypatched for this run")
-    if len(valid_lat) == 0:
-        warnings.append(
-            "ZERO_VALID_ALLOWED: all valid requests were refused "
-            "(check UNEXPECTED_SESSION_CALL_COUNT / session drift or FROZEN_BASELINE_DRIFT in workspace)"
-        )
-
-    artifacts_sha256 = {
-        p.name: _sha256_file(p)
-        for p in (refusal_ledger, execution_ledger, passport_path, watermark_path)
-        if p.exists()
-    }
-
-    env = os.environ.copy()
-    env["PYTHONPATH"] = (
-        f"{REPO_ROOT}{os.pathsep}{env['PYTHONPATH']}"
-        if env.get("PYTHONPATH")
-        else str(REPO_ROOT)
-    )
-
-    summary: dict[str, Any] = {
-        "mode": mode_name,
-        "direct_gate_race": direct_race,
-        "frozen_baseline_bound": not skip_baseline_check,
-        "execution_lock_timeout_sec": execution_lock_timeout_sec,
-        "baseline_prep": baseline_prep,
-        "warnings": warnings,
-        "total_mixed_requests": total,
-        "concurrent_workers": workers,
-        "duration_sec": round(total_sec, 3),
-        "throughput_req_per_sec": round(total / max(total_sec, 1e-6), 2),
-        "unexpected_exceptions": unexpected_exceptions,
-        "contention_diagnostics": {
-            "isolated_gate": True,
-            "contract_enforced": False,
-            "note": "FailClosedMCPGate does not enforce params.idempotency_key single-winner semantics",
-            "rounds": contest_rounds,
-            "contenders_per_round": contenders,
-            "duration_sec": round(contest_sec, 3),
-            "breakdown": contest_breakdown,
-            "winners_per_round": winners_per_round,
-            "non_single_winner_rounds": non_single_winner_rounds,
-        },
-        "mixed_breakdown": mixed_breakdown,
-        "latency_ms": {
-            "valid_allowed": {
-                "count": len(valid_lat),
-                "p50": _percentile(valid_lat, 0.50),
-                "p99": _percentile(valid_lat, 0.99),
-                "gate_p50": _percentile(valid_gate_lat, 0.50),
-                "gate_p99": _percentile(valid_gate_lat, 0.99),
-                "max": round(max(valid_lat, default=0.0), 3),
-            },
-            "adversarial_refused": {
-                "count": len(denied_lat),
-                "p50": _percentile(denied_lat, 0.50),
-                "p99": _percentile(denied_lat, 0.99),
-                "gate_p50": _percentile(denied_gate_lat, 0.50),
-                "gate_p99": _percentile(denied_gate_lat, 0.99),
-                "max": round(max(denied_lat, default=0.0), 3),
-            },
-        },
-        "artifacts_sha256": artifacts_sha256,
-        "audit_note": (
-            "External auditors can verify reproducibility by matching artifacts_sha256 "
-            "against the persisted ledgers and confirming tamper_probe.verdict == "
-            "tamper_probe.expected_verdict (IMPOSSIBLE_CONTRADICTION)."
-        ),
-    }
-
-    if refusal_ledger.exists():
-        kri_proc = subprocess.run(
-            [
-                sys.executable,
-                str(REPO_ROOT / "tools" / "grc_kri_report.py"),
-                "--ledger",
-                str(refusal_ledger),
-                "--format",
-                "json",
-            ],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        summary["grc_kri"] = json.loads(kri_proc.stdout)
-
-    isr_script = REPO_ROOT / "tools" / "impossible_state_reader.py"
-    if execution_ledger.exists() and isr_script.exists():
-        isr_proc = subprocess.run(
-            [
-                sys.executable,
-                str(isr_script),
-                str(execution_ledger),
-                "--json",
-                "--fail-on-contradiction",
-            ],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        summary["impossible_state_reader"] = json.loads(isr_proc.stdout)
-        summary["tamper_probe"] = _run_tamper_probe(execution_ledger, isr_script, env)
-    else:
-        summary["tamper_probe"] = {
-            "checked": False,
-            "passed": False,
-            "expected_verdict": "IMPOSSIBLE_CONTRADICTION",
-            "matches_expected_verdict": False,
-            "reason": "missing_execution_ledger" if not execution_ledger.exists() else "missing_reader",
-        }
-
-    return summary
+        if run_root is not None and run_root.exists():
+            shutil.rmtree(run_root, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -783,6 +861,40 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=30.0,
         help="Exclusive lock timeout (seconds) for execution_seals.jsonl under direct races",
+    )
+    parser.add_argument(
+        "--no-fsync",
+        action="store_true",
+        help="Disable os.fsync on gate ledgers during benchmark runs",
+    )
+    parser.add_argument(
+        "--seal-batch-size",
+        type=int,
+        default=32,
+        help="Max execution seals coalesced per group-commit fsync epoch",
+    )
+    parser.add_argument(
+        "--seal-batch-window-ms",
+        type=float,
+        default=2.0,
+        help="Group-commit wait window (ms) before leader triggers os.fsync",
+    )
+    parser.add_argument(
+        "--seal-durability",
+        choices=("sync", "async"),
+        default="sync",
+        help="Execution seal fsync mode passed to FailClosedMCPGate",
+    )
+    parser.add_argument(
+        "--seal-flush-interval-ms",
+        type=float,
+        default=20.0,
+        help="Background fsync flush interval (ms) when --seal-durability=async",
+    )
+    parser.add_argument(
+        "--ledger-tmpfs",
+        action="store_true",
+        help="Place temporary workspace and ledger artifacts under /dev/shm when available",
     )
     parser.add_argument(
         "--race-mode",
@@ -831,6 +943,12 @@ def main(argv: list[str] | None = None) -> int:
             skip_baseline_check=args.skip_baseline_check,
             hydrate_baseline=args.hydrate_baseline,
             execution_lock_timeout_sec=args.execution_lock_timeout,
+            fsync_enabled=not args.no_fsync,
+            seal_batch_size=args.seal_batch_size,
+            seal_batch_window_ms=args.seal_batch_window_ms,
+            seal_durability=args.seal_durability,
+            seal_flush_interval_ms=args.seal_flush_interval_ms,
+            ledger_tmpfs=args.ledger_tmpfs,
         )
         reports[mode] = mode_summary
         if args.strict_invariants:
