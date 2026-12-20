@@ -37,10 +37,16 @@ jobs:
           set -euo pipefail
           set -o pipefail
           mkdir -p court_logs
-          bash tools/e2e_fail_closed_check.sh | tee court_logs/negative_proof.log
+          bash tools/e2e_fail_closed_check.sh 2>&1 | tee court_logs/negative_proof.log
           BUNDLE_ARGS=()
-          [ -f /tmp/hailab_forensic_audit_bundle.tar.gz ] && BUNDLE_ARGS=(--bundle /tmp/hailab_forensic_audit_bundle.tar.gz)
-          python3 tools/build_evidence_pack.py --log court_logs/negative_proof.log "${BUNDLE_ARGS[@]}" --out-dir court_logs/evidence_pack --strict
+          if [ -f /tmp/hailab_forensic_audit_bundle.tar.gz ]; then
+            BUNDLE_ARGS=(--bundle /tmp/hailab_forensic_audit_bundle.tar.gz)
+          fi
+          python3 tools/build_evidence_pack.py \
+            --log court_logs/negative_proof.log \
+            "${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"}" \
+            --out-dir court_logs/evidence_pack \
+            --strict
           PACK_VERDICT="$(tr -d '[:space:]' < court_logs/evidence_pack/VERDICT_HASH.txt)"
           META_VALS="$(python3 -c 'import json,pathlib; m=json.loads(pathlib.Path("court_logs/evidence_pack/manifest.json").read_text()); print(m.get("isr","UNKNOWN")); print(m.get("pub_fp","UNKNOWN")); print(m.get("source_verdict_hash") or "MISSING")')"
           echo "isr=$(printf '%s\n' "$META_VALS" | sed -n 1p)" >> "$GITHUB_OUTPUT"
@@ -56,10 +62,11 @@ jobs:
           echo '- SOURCE_VERDICT_HASH: `${{ steps.e2e.outputs.source_verdict_hash }}`' >> "$GITHUB_STEP_SUMMARY"
           echo '- EVIDENCE_PACK_VERDICT_HASH: `${{ steps.e2e.outputs.verdict_hash }}`' >> "$GITHUB_STEP_SUMMARY"
       - name: Verify checksums
-        if: always()
+        if: success()
         run: |
           set -euo pipefail
-          [ -f court_logs/evidence_pack/SHA256SUMS.txt ] && (cd court_logs/evidence_pack && sha256sum -c SHA256SUMS.txt)
+          test -f court_logs/evidence_pack/SHA256SUMS.txt
+          (cd court_logs/evidence_pack && sha256sum -c SHA256SUMS.txt)
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -133,8 +140,15 @@ jobs:
           test -f incoming_artifacts/fault_injection_v3.json
           cp incoming_artifacts/negative_proof.log court_logs/negative_proof.log
           BUNDLE_ARGS=()
-          [ -f incoming_artifacts/hailab_forensic_audit_bundle.tar.gz ] && BUNDLE_ARGS=(--bundle incoming_artifacts/hailab_forensic_audit_bundle.tar.gz)
-          python3 tools/build_evidence_pack.py --log court_logs/negative_proof.log "${BUNDLE_ARGS[@]}" --fault-report incoming_artifacts/fault_injection_v3.json --out-dir court_logs/evidence_pack --strict
+          if [ -f incoming_artifacts/hailab_forensic_audit_bundle.tar.gz ]; then
+            BUNDLE_ARGS=(--bundle incoming_artifacts/hailab_forensic_audit_bundle.tar.gz)
+          fi
+          python3 tools/build_evidence_pack.py \
+            --log court_logs/negative_proof.log \
+            "${BUNDLE_ARGS[@]+"${BUNDLE_ARGS[@]}"}" \
+            --fault-report incoming_artifacts/fault_injection_v3.json \
+            --out-dir court_logs/evidence_pack \
+            --strict
           (cd court_logs/evidence_pack && sha256sum -c SHA256SUMS.txt)
           echo "sealed_verdict=$(tr -d '[:space:]' < court_logs/evidence_pack/VERDICT_HASH.txt)" >> "$GITHUB_OUTPUT"
       - name: Sealed summary
