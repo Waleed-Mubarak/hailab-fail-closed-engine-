@@ -21,6 +21,14 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          python3 -c "import cryptography" 2>/dev/null || pip install cryptography
+
       - name: Compile & syntax-check E2E gate
         run: |
           bash -n tools/e2e_fail_closed_check.sh
@@ -84,6 +92,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          python3 -c "import cryptography" 2>/dev/null || pip install cryptography
 
       - name: Compile & syntax-check fault injection modules
         run: |
