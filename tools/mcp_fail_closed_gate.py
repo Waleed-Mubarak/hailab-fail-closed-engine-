@@ -8,6 +8,7 @@ maintains a persistent hash-chained refusal ledger, and issues Forensic Passport
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextvars
 import copy
 import hashlib
@@ -531,7 +532,122 @@ class GroupCommitSealWriter:
         return enriched
 
 
+class AsyncSealFlusher:
+    """
+    مُفرِّغ خلفي لمزامنة execution_seals.jsonl عبر os.fsync خارج المسار الحرج للاستجابة.
+    يحافظ على الترتيب التسلسلي المكتوب تحت exclusive_ledger_lock.
+    """
+
+    def __init__(
+        self,
+        *,
+        flush_interval_sec: float = 0.02,
+        flush_max_items: int = 64,
+    ) -> None:
+        self.flush_interval_sec = max(0.002, float(flush_interval_sec))
+        self.flush_max_items = max(1, int(flush_max_items))
+        self._lock = threading.Lock()
+        self._targets: dict[Path, dict[str, Any]] = {}
+        self._atexit_registered = False
+
+    def _ensure_atexit(self) -> None:
+        if self._atexit_registered:
+            return
+        self._atexit_registered = True
+        atexit.register(self.flush_all)
+
+    def schedule_fsync(self, execution_ledger_path: Path) -> None:
+        resolved = Path(execution_ledger_path).resolve()
+        self._ensure_atexit()
+
+        with self._lock:
+            state = self._targets.get(resolved)
+            if state is None:
+                state = {
+                    "pending": 0,
+                    "stop": False,
+                    "wakeup": threading.Event(),
+                    "last_error": None,
+                    "thread": None,
+                }
+                thread = threading.Thread(
+                    target=self._worker_loop,
+                    args=(resolved, state),
+                    name=f"seal-flusher-{resolved.name}",
+                    daemon=True,
+                )
+                state["thread"] = thread
+                self._targets[resolved] = state
+                thread.start()
+
+            state["pending"] += 1
+            if state["pending"] >= self.flush_max_items:
+                state["wakeup"].set()
+
+    def _flush_once(self, resolved: Path, state: dict[str, Any]) -> None:
+        with self._lock:
+            if state["pending"] <= 0:
+                return
+            state["pending"] = 0
+            state["wakeup"].clear()
+
+        if not resolved.exists():
+            return
+        try:
+            fd = os.open(resolved, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except BaseException as exc:
+            with self._lock:
+                state["last_error"] = exc
+
+    def _worker_loop(self, resolved: Path, state: dict[str, Any]) -> None:
+        while True:
+            state["wakeup"].wait(timeout=self.flush_interval_sec)
+            with self._lock:
+                stop = bool(state["stop"])
+                has_pending = state["pending"] > 0
+            if has_pending:
+                self._flush_once(resolved, state)
+            if stop:
+                with self._lock:
+                    if state["pending"] <= 0:
+                        break
+
+    def flush_path(self, execution_ledger_path: Path, timeout_sec: float = 5.0) -> None:
+        resolved = Path(execution_ledger_path).resolve()
+        with self._lock:
+            state = self._targets.get(resolved)
+        if state is None:
+            return
+        self._flush_once(resolved, state)
+        deadline = time.monotonic() + max(0.1, timeout_sec)
+        while time.monotonic() < deadline:
+            with self._lock:
+                if state["pending"] <= 0:
+                    break
+            time.sleep(0.005)
+        err = state.get("last_error")
+        if err is not None:
+            raise err
+
+    def flush_all(self) -> None:
+        with self._lock:
+            items = list(self._targets.items())
+        for resolved, state in items:
+            with self._lock:
+                state["stop"] = True
+                state["wakeup"].set()
+            self._flush_once(resolved, state)
+            thread = state.get("thread")
+            if isinstance(thread, threading.Thread) and thread.is_alive():
+                thread.join(timeout=2.0)
+
+
 _DEFAULT_SEAL_WRITER = GroupCommitSealWriter()
+_DEFAULT_ASYNC_FLUSHER = AsyncSealFlusher()
 
 
 def _build_binding_payload(
@@ -653,15 +769,28 @@ def _append_execution_seal_record(
     *,
     lock_timeout_sec: float = 15.0,
     fsync_enabled: bool = True,
+    durability: str = "sync",
     seal_writer: GroupCommitSealWriter | None = None,
+    async_flusher: AsyncSealFlusher | None = None,
 ) -> dict[str, Any]:
     writer = seal_writer if seal_writer is not None else _DEFAULT_SEAL_WRITER
-    return writer.append_and_sync(
+    mode = "async" if durability == "async" else "sync"
+    effective_fsync = bool(fsync_enabled) and mode == "sync"
+    enriched = writer.append_and_sync(
         execution_ledger_path,
         record,
         lock_timeout_sec=lock_timeout_sec,
-        fsync_enabled=fsync_enabled,
+        fsync_enabled=effective_fsync,
     )
+    if fsync_enabled and mode == "async":
+        flusher = async_flusher if async_flusher is not None else _DEFAULT_ASYNC_FLUSHER
+        flusher.schedule_fsync(execution_ledger_path)
+        enriched["durability"] = "buffered_pending_fsync"
+    elif effective_fsync:
+        enriched["durability"] = "fsynced"
+    else:
+        enriched["durability"] = "unbuffered_no_fsync"
+    return enriched
 
 
 def _compute_policy_sha256(policy_obj: dict[str, Any]) -> str:
@@ -1036,6 +1165,8 @@ class FailClosedMCPGate:
         fsync_enabled: bool = True,
         seal_batch_max_items: int = 32,
         seal_batch_window_sec: float = 0.002,
+        seal_durability: str = "sync",
+        seal_flush_interval_sec: float = 0.02,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.ledger_path = Path(ledger_path)
@@ -1061,9 +1192,14 @@ class FailClosedMCPGate:
         )
         self.baseline_cache_ttl_sec = max(0.0, float(baseline_cache_ttl_sec))
         self.fsync_enabled = bool(fsync_enabled)
+        self.seal_durability = "async" if seal_durability == "async" else "sync"
         self._seal_writer = GroupCommitSealWriter(
             batch_max_items=seal_batch_max_items,
             batch_window_sec=seal_batch_window_sec,
+        )
+        self._async_flusher = AsyncSealFlusher(
+            flush_interval_sec=seal_flush_interval_sec,
+            flush_max_items=max(64, int(seal_batch_max_items) * 2),
         )
 
         self.ledger: PersistentRefusalLedger | None = None
@@ -1778,12 +1914,15 @@ class FailClosedMCPGate:
                     seal_record,
                     lock_timeout_sec=self.execution_lock_timeout_sec,
                     fsync_enabled=self.fsync_enabled,
+                    durability=self.seal_durability,
                     seal_writer=self._seal_writer,
+                    async_flusher=self._async_flusher,
                 )
                 chained_meta = {
                     "seal_seq": persisted_rec["seal_seq"],
                     "prev_seal_hash": persisted_rec["prev_seal_hash"],
                     "seal_hash": persisted_rec["seal_hash"],
+                    "durability": persisted_rec.get("durability", "fsynced"),
                 }
 
             enriched = {
@@ -2020,6 +2159,18 @@ def main(argv: list[str] | None = None) -> int:
         default=2.0,
         help="Group-commit wait window (ms) before leader triggers os.fsync",
     )
+    parser.add_argument(
+        "--seal-durability",
+        choices=["sync", "async"],
+        default="sync",
+        help="Execution seal fsync mode: sync (blocking) or async (background flusher)",
+    )
+    parser.add_argument(
+        "--seal-flush-interval-ms",
+        type=float,
+        default=20.0,
+        help="Background fsync flush interval (ms) when --seal-durability=async",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -2053,6 +2204,8 @@ def main(argv: list[str] | None = None) -> int:
         fsync_enabled=not args.no_fsync,
         seal_batch_max_items=args.seal_batch_size,
         seal_batch_window_sec=args.seal_batch_window_ms / 1000.0,
+        seal_durability=args.seal_durability,
+        seal_flush_interval_sec=args.seal_flush_interval_ms / 1000.0,
     )
 
     for raw_line in sys.stdin:
