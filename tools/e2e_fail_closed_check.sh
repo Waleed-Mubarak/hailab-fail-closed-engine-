@@ -35,6 +35,8 @@ PASSPORT_OK="$WORK_DIR/agent_passport.json"
 LEDGER_CORRUPTED="$WORK_DIR/corrupted_ledger.jsonl"
 PASSPORT_CORRUPTED="$WORK_DIR/corrupted_passport.json"
 BUNDLE_TAR="$WORK_DIR/signed_bundle.tar.gz"
+BUNDLE_TAMPERED="$WORK_DIR/tampered_bundle.tar.gz"
+BUNDLE_EXTRACT="$WORK_DIR/bundle_extract"
 WITNESS_HEX="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
 echo "[1/7] Generating Ed25519 keys..."
@@ -45,7 +47,8 @@ openssl pkey -in "$WRONG_PRIV_KEY" -pubout -out "$WRONG_PUB_KEY" 2>/dev/null
 
 openssl genpkey -algorithm Ed25519 -out "$BUNDLE_PRIV" 2>/dev/null
 openssl pkey -in "$BUNDLE_PRIV" -pubout -out "$BUNDLE_PUB" 2>/dev/null
-openssl genpkey -algorithm Ed25519 2>/dev/null | openssl pkey -pubout -out "$BUNDLE_WRONG_PUB" 2>/dev/null
+openssl genpkey -algorithm Ed25519 -out "$WORK_DIR/bundle_wrong_priv.pem" 2>/dev/null
+openssl pkey -in "$WORK_DIR/bundle_wrong_priv.pem" -pubout -out "$BUNDLE_WRONG_PUB" 2>/dev/null
 
 cp "$POLICY_SRC" "$POLICY_COPY"
 
@@ -167,6 +170,42 @@ RC_BUNDLE_WRONG_KEY=$?
 set -e
 test "$RC_BUNDLE_WRONG_KEY" -eq 2
 
+echo "[6.5/7] Negative post-signature tamper test & cross-ledger ISR check..."
+mkdir -p "$BUNDLE_EXTRACT"
+tar -xzf "$BUNDLE_TAR" -C "$BUNDLE_EXTRACT"
+
+TARGET_JSONL="$(find "$BUNDLE_EXTRACT" -name '*.jsonl' | head -n 1 || true)"
+test -n "$TARGET_JSONL"
+python3 - "$TARGET_JSONL" <<'PY'
+import sys
+p = sys.argv[1]
+raw = open(p, "rb").read()
+assert raw, "Empty JSONL inside bundle"
+idx = len(raw) - 2 if len(raw) > 2 else 0
+mutated = bytearray(raw)
+mutated[idx] = ord('0') if mutated[idx] != ord('0') else ord('f')
+open(p, "wb").write(bytes(mutated))
+PY
+tar -czf "$BUNDLE_TAMPERED" -C "$BUNDLE_EXTRACT" .
+
+set +e
+PYTHONPATH="$REPO_ROOT" python3 tools/verify_audit_bundle.py \
+  "$BUNDLE_TAMPERED" \
+  --public-key-pem "$BUNDLE_PUB" >/dev/null 2>&1
+RC_BUNDLE_TAMPERED=$?
+set -e
+test "$RC_BUNDLE_TAMPERED" -ne 0
+
+ISR_STATUS="SKIPPED"
+SEALS_CANDIDATE="$(find "$BUNDLE_EXTRACT" -name '*seal*.jsonl' | head -n 1 || true)"
+if [ -f "$REPO_ROOT/tools/impossible_state_reader.py" ] && [ -n "$SEALS_CANDIDATE" ]; then
+  PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tools/impossible_state_reader.py" \
+    "$SEALS_CANDIDATE" \
+    --json \
+    --fail-on-contradiction >/dev/null
+  ISR_STATUS="CONSISTENT"
+fi
+
 echo "[7/7] Checking GRC KRI report on healthy and corrupted ledgers..."
 KRI_OK_OUT="$(PYTHONPATH="$REPO_ROOT" python3 tools/grc_kri_report.py --ledger "$LEDGER_OK" --format json)"
 echo "$KRI_OK_OUT" | python3 -c '
@@ -205,4 +244,11 @@ print(
 )
 PY
 
-echo "ALL E2E FAIL-CLOSED CHECKS PASSED."
+PUB_FP="$(sha256sum "$BUNDLE_PUB" | awk '{print $1}' | cut -c1-16)"
+VERDICT_HASH="$(
+  {
+    sha256sum "$LEDGER_OK" "$PASSPORT_OK" "$BUNDLE_TAR"
+    echo "pub_fp=$PUB_FP isr=$ISR_STATUS wrong_policy=$RC_WRONG_POLICY_KEY tampered_policy=$RC_TAMPERED_POLICY wrong_bundle_key=$RC_BUNDLE_WRONG_KEY tampered_bundle=$RC_BUNDLE_TAMPERED"
+  } | sha256sum | awk '{print $1}'
+)"
+echo "ALL E2E FAIL-CLOSED CHECKS PASSED. ISR=$ISR_STATUS PUB_FP=$PUB_FP VERDICT_HASH=$VERDICT_HASH"
