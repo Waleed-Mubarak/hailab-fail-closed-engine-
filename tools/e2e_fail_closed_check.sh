@@ -37,6 +37,7 @@ PASSPORT_CORRUPTED="$WORK_DIR/corrupted_passport.json"
 BUNDLE_TAR="$WORK_DIR/signed_bundle.tar.gz"
 BUNDLE_TAMPERED="$WORK_DIR/tampered_bundle.tar.gz"
 BUNDLE_EXTRACT="$WORK_DIR/bundle_extract"
+BUNDLE_ISR_EXTRACT="$WORK_DIR/bundle_isr_extract"
 WITNESS_HEX="00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
 echo "[1/7] Generating Ed25519 keys..."
@@ -196,8 +197,11 @@ RC_BUNDLE_TAMPERED=$?
 set -e
 test "$RC_BUNDLE_TAMPERED" -ne 0
 
+mkdir -p "$BUNDLE_ISR_EXTRACT"
+tar -xzf "$BUNDLE_TAR" -C "$BUNDLE_ISR_EXTRACT"
+
 ISR_STATUS="SKIPPED"
-SEALS_CANDIDATE="$(find "$BUNDLE_EXTRACT" -type f \( -name '*seal*.jsonl' -o -name 'refusal_ledger.jsonl' \) | head -n 1 || true)"
+SEALS_CANDIDATE="$(find "$BUNDLE_ISR_EXTRACT" -type f \( -name '*seal*.jsonl' -o -name 'refusal_ledger.jsonl' \) | head -n 1 || true)"
 if [ -f "$REPO_ROOT/tools/impossible_state_reader.py" ] && [ -n "$SEALS_CANDIDATE" ]; then
   ISR_JSON="$(
     PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tools/impossible_state_reader.py" \
@@ -209,6 +213,7 @@ if [ -f "$REPO_ROOT/tools/impossible_state_reader.py" ] && [ -n "$SEALS_CANDIDAT
     printf '%s' "$ISR_JSON" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("verdict") or "CONSISTENT")'
   )"
 fi
+test "$ISR_STATUS" = "CONSISTENT"
 
 echo "[7/7] Checking GRC KRI report on healthy and corrupted ledgers..."
 KRI_OK_OUT="$(PYTHONPATH="$REPO_ROOT" python3 tools/grc_kri_report.py --ledger "$LEDGER_OK" --format json)"
