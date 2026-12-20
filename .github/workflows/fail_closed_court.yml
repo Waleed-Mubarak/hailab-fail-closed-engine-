@@ -2,11 +2,9 @@ name: Fail-Closed Forensic Court
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -16,94 +14,53 @@ jobs:
   negative-proof-court:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: "pip"
-
-      - name: Install Python dependencies
+      - name: Install deps
         run: |
           set -euo pipefail
           python3 -m pip install --upgrade pip
-          if [ -f requirements.lock ]; then
-            pip install --require-hashes -r requirements.lock
-          elif [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          else
-            pip install "cryptography>=42.0,<46.0"
-          fi
-          python3 -c "import cryptography; print(cryptography.__version__)"
-
-      - name: Compile & syntax-check E2E gate
+          if [ -f requirements.lock ]; then pip install --require-hashes -r requirements.lock
+          elif [ -f requirements.txt ]; then pip install -r requirements.txt
+          else pip install "cryptography>=42.0,<46.0"; fi
+      - name: Syntax check
         run: |
           set -euo pipefail
           bash -n tools/e2e_fail_closed_check.sh
           python3 -m py_compile tools/*.py tools/build_evidence_pack.py tools/export_audit_bundle.py
-
-      - name: Run negative-proof E2E verification & build Evidence Pack
+      - name: Run E2E and build Evidence Pack
         id: e2e
         run: |
           set -euo pipefail
           set -o pipefail
           mkdir -p court_logs
-
           bash tools/e2e_fail_closed_check.sh | tee court_logs/negative_proof.log
-
           BUNDLE_ARGS=()
-          if [ -f /tmp/hailab_forensic_audit_bundle.tar.gz ]; then
-            BUNDLE_ARGS=(--bundle /tmp/hailab_forensic_audit_bundle.tar.gz)
-          fi
-
-          python3 tools/build_evidence_pack.py \
-            --log court_logs/negative_proof.log \
-            "${BUNDLE_ARGS[@]}" \
-            --out-dir court_logs/evidence_pack \
-            --strict
-
+          [ -f /tmp/hailab_forensic_audit_bundle.tar.gz ] && BUNDLE_ARGS=(--bundle /tmp/hailab_forensic_audit_bundle.tar.gz)
+          python3 tools/build_evidence_pack.py --log court_logs/negative_proof.log "${BUNDLE_ARGS[@]}" --out-dir court_logs/evidence_pack --strict
           PACK_VERDICT="$(tr -d '[:space:]' < court_logs/evidence_pack/VERDICT_HASH.txt)"
-          META_VALS="$(python3 - <<'PY'
-import json
-from pathlib import Path
-
-m = json.loads(Path("court_logs/evidence_pack/manifest.json").read_text(encoding="utf-8"))
-print(m.get("isr", "UNKNOWN"))
-print(m.get("pub_fp", "UNKNOWN"))
-print(m.get("source_verdict_hash") or "MISSING")
-PY
-)"
-          ISR_VAL="$(printf '%s\n' "$META_VALS" | sed -n '1p')"
-          PUB_FP_VAL="$(printf '%s\n' "$META_VALS" | sed -n '2p')"
-          SRC_HASH_VAL="$(printf '%s\n' "$META_VALS" | sed -n '3p')"
-
-          echo "isr=${ISR_VAL}" >> "$GITHUB_OUTPUT"
-          echo "pub_fp=${PUB_FP_VAL}" >> "$GITHUB_OUTPUT"
-          echo "source_verdict_hash=${SRC_HASH_VAL}" >> "$GITHUB_OUTPUT"
+          META_VALS="$(python3 -c 'import json,pathlib; m=json.loads(pathlib.Path("court_logs/evidence_pack/manifest.json").read_text()); print(m.get("isr","UNKNOWN")); print(m.get("pub_fp","UNKNOWN")); print(m.get("source_verdict_hash") or "MISSING")')"
+          echo "isr=$(printf '%s\n' "$META_VALS" | sed -n 1p)" >> "$GITHUB_OUTPUT"
+          echo "pub_fp=$(printf '%s\n' "$META_VALS" | sed -n 2p)" >> "$GITHUB_OUTPUT"
+          echo "source_verdict_hash=$(printf '%s\n' "$META_VALS" | sed -n 3p)" >> "$GITHUB_OUTPUT"
           echo "verdict_hash=${PACK_VERDICT}" >> "$GITHUB_OUTPUT"
-
-      - name: Publish court verdict to job summary
+      - name: Job summary
         if: always()
         run: |
-          cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          ## Fail-Closed Forensic Court — Negative Proof
-          - ISR: `${{ steps.e2e.outputs.isr }}`
-          - PUB_FP: `${{ steps.e2e.outputs.pub_fp }}`
-          - SOURCE_VERDICT_HASH: `${{ steps.e2e.outputs.source_verdict_hash }}`
-          - EVIDENCE_PACK_VERDICT_HASH: `${{ steps.e2e.outputs.verdict_hash }}`
-          EOF
-
-      - name: Verify evidence pack checksums
+          echo '## Fail-Closed Forensic Court — Negative Proof' >> "$GITHUB_STEP_SUMMARY"
+          echo '- ISR: `${{ steps.e2e.outputs.isr }}`' >> "$GITHUB_STEP_SUMMARY"
+          echo '- PUB_FP: `${{ steps.e2e.outputs.pub_fp }}`' >> "$GITHUB_STEP_SUMMARY"
+          echo '- SOURCE_VERDICT_HASH: `${{ steps.e2e.outputs.source_verdict_hash }}`' >> "$GITHUB_STEP_SUMMARY"
+          echo '- EVIDENCE_PACK_VERDICT_HASH: `${{ steps.e2e.outputs.verdict_hash }}`' >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify checksums
         if: always()
         run: |
           set -euo pipefail
-          if [ -f court_logs/evidence_pack/SHA256SUMS.txt ]; then
-            (cd court_logs/evidence_pack && sha256sum -c SHA256SUMS.txt)
-          fi
-
-      - name: Upload court log & evidence pack artifact
+          [ -f court_logs/evidence_pack/SHA256SUMS.txt ] && (cd court_logs/evidence_pack && sha256sum -c SHA256SUMS.txt)
+      - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -116,98 +73,33 @@ PY
   adversarial-fault-court:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: "pip"
-
-      - name: Install Python dependencies
+      - name: Install deps
         run: |
           set -euo pipefail
           python3 -m pip install --upgrade pip
-          if [ -f requirements.lock ]; then
-            pip install --require-hashes -r requirements.lock
-          elif [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          else
-            pip install "cryptography>=42.0,<46.0"
-          fi
-
-      - name: Compile & syntax-check fault suites
-        run: |
-          set -euo pipefail
-          python3 -m py_compile tools/*.py
-
-      - name: Run adversarial fault & unit suites
+          if [ -f requirements.lock ]; then pip install --require-hashes -r requirements.lock
+          elif [ -f requirements.txt ]; then pip install -r requirements.txt
+          else pip install "cryptography>=42.0,<46.0"; fi
+      - name: Run fault suites
         run: |
           set -euo pipefail
           mkdir -p artifacts/fault-court
           if [ -f tools/fault_injection_non_repudiation_v3.py ]; then
-            PYTHONPATH=. python3 tools/fault_injection_non_repudiation_v3.py \
-              --workers 4 \
-              --total 120 \
-              --out-json artifacts/fault-court/fault_injection_v3.json \
-              > artifacts/fault-court/stdout.log
-
-            python3 - <<'PY'
-import json, sys
-from pathlib import Path
-
-data = json.loads(Path("artifacts/fault-court/fault_injection_v3.json").read_text(encoding="utf-8"))
-kms = next((s for s in data.get("scenarios", []) if s.get("scenario") == "kms_outage_no_fallback"), {})
-passed = bool(data.get("passed"))
-att_ok = bool(data.get("attestation_verified"))
-adapter_ok = bool(kms.get("adapter_enforced"))
-if not (passed and att_ok and adapter_ok):
-    print(
-        f"FAULT_COURT_GATE_FAILED: passed={passed} attestation_verified={att_ok} adapter_enforced={adapter_ok}",
-        file=sys.stderr,
-    )
-    sys.exit(2)
-PY
-
-            sha256sum \
-              artifacts/fault-court/fault_injection_v3.json \
-              artifacts/fault-court/stdout.log \
-              > artifacts/fault-court/SHA256SUMS.txt
+            PYTHONPATH=. python3 tools/fault_injection_non_repudiation_v3.py --workers 4 --total 120 --out-json artifacts/fault-court/fault_injection_v3.json > artifacts/fault-court/stdout.log
+            python3 -c 'import json,sys,pathlib; d=json.loads(pathlib.Path("artifacts/fault-court/fault_injection_v3.json").read_text()); kms=next((s for s in d.get("scenarios",[]) if s.get("scenario")=="kms_outage_no_fallback"),{}); sys.exit(0 if (d.get("passed") and d.get("attestation_verified") and kms.get("adapter_enforced")) else 2)'
+            sha256sum artifacts/fault-court/fault_injection_v3.json artifacts/fault-court/stdout.log > artifacts/fault-court/SHA256SUMS.txt
           else
-            echo "NOTE: tools/fault_injection_non_repudiation_v3.py absent; running authoritative unit suites"
             PYTHONPATH=. python3 -m unittest tools.test_guarded_refusal_executor -v
             PYTHONPATH=. python3 -m unittest tools.test_grc_kri_report -v
-            python3 - <<'PY'
-import json, platform, subprocess, sys
-from datetime import datetime, timezone
-from pathlib import Path
-
-suites = [
-    "tools.test_guarded_refusal_executor",
-    "tools.test_grc_kri_report",
-]
-results = []
-for mod in suites:
-    proc = subprocess.run([sys.executable, "-m", "unittest", mod], capture_output=True, text=True)
-    results.append({"module": mod, "returncode": proc.returncode, "ok": proc.returncode == 0})
-
-report = {
-    "schema_version": "fault_court_fallback.v1",
-    "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-    "python": platform.python_version(),
-    "suites": results,
-    "all_passed": all(r["ok"] for r in results),
-}
-out = Path("artifacts/fault-court/fault_injection_v3.json")
-out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-if not report["all_passed"]:
-    raise SystemExit(1)
-PY
+            python3 -c 'import json,platform,subprocess,sys,pathlib,datetime; suites=["tools.test_guarded_refusal_executor","tools.test_grc_kri_report"]; res=[{"module":m,"returncode":p.returncode,"ok":p.returncode==0} for m in suites for p in [subprocess.run([sys.executable,"-m","unittest",m],capture_output=True,text=True)]]; rep={"schema_version":"fault_court_fallback.v1","generated_at_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),"python":platform.python_version(),"suites":res,"all_passed":all(r["ok"] for r in res)}; out=pathlib.Path("artifacts/fault-court/fault_injection_v3.json"); out.write_text(json.dumps(rep,indent=2)+"\n"); sys.exit(0 if rep["all_passed"] else 1)'
             sha256sum artifacts/fault-court/fault_injection_v3.json > artifacts/fault-court/SHA256SUMS.txt
           fi
-
-      - name: Upload fault court report
+      - name: Upload fault report
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -220,68 +112,37 @@ PY
 
   seal-court-verdict:
     runs-on: ubuntu-latest
-    needs:
-      - negative-proof-court
-      - adversarial-fault-court
+    needs: [negative-proof-court, adversarial-fault-court]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: "pip"
-
-      - name: Download court artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           pattern: "*-court-*"
           merge-multiple: true
           path: incoming_artifacts
-
-      - name: Rebuild sealed evidence pack with fault report
+      - name: Seal evidence pack
         id: seal
         run: |
           set -euo pipefail
           mkdir -p court_logs
-
-          if [ ! -f incoming_artifacts/negative_proof.log ]; then
-            echo "ERROR: missing negative_proof.log from negative-proof-court" >&2
-            exit 1
-          fi
-          if [ ! -f incoming_artifacts/fault_injection_v3.json ]; then
-            echo "ERROR: missing fault_injection_v3.json from adversarial-fault-court" >&2
-            exit 1
-          fi
-
+          test -f incoming_artifacts/negative_proof.log
+          test -f incoming_artifacts/fault_injection_v3.json
           cp incoming_artifacts/negative_proof.log court_logs/negative_proof.log
-
           BUNDLE_ARGS=()
-          if [ -f incoming_artifacts/hailab_forensic_audit_bundle.tar.gz ]; then
-            BUNDLE_ARGS=(--bundle incoming_artifacts/hailab_forensic_audit_bundle.tar.gz)
-          fi
-
-          python3 tools/build_evidence_pack.py \
-            --log court_logs/negative_proof.log \
-            "${BUNDLE_ARGS[@]}" \
-            --fault-report incoming_artifacts/fault_injection_v3.json \
-            --out-dir court_logs/evidence_pack \
-            --strict
-
+          [ -f incoming_artifacts/hailab_forensic_audit_bundle.tar.gz ] && BUNDLE_ARGS=(--bundle incoming_artifacts/hailab_forensic_audit_bundle.tar.gz)
+          python3 tools/build_evidence_pack.py --log court_logs/negative_proof.log "${BUNDLE_ARGS[@]}" --fault-report incoming_artifacts/fault_injection_v3.json --out-dir court_logs/evidence_pack --strict
           (cd court_logs/evidence_pack && sha256sum -c SHA256SUMS.txt)
-          SEALED_VERDICT="$(tr -d '[:space:]' < court_logs/evidence_pack/VERDICT_HASH.txt)"
-          echo "sealed_verdict=${SEALED_VERDICT}" >> "$GITHUB_OUTPUT"
-
-      - name: Publish sealed court verdict summary
+          echo "sealed_verdict=$(tr -d '[:space:]' < court_logs/evidence_pack/VERDICT_HASH.txt)" >> "$GITHUB_OUTPUT"
+      - name: Sealed summary
         run: |
-          cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
-          ## Sealed Fail-Closed Forensic Court Verdict
-          - Status: `PASSED (BOTH COURTS)`
-          - SEALED_VERDICT_HASH: `${{ steps.seal.outputs.sealed_verdict }}`
-          EOF
-
-      - name: Upload sealed evidence pack
+          echo '## Sealed Fail-Closed Forensic Court Verdict' >> "$GITHUB_STEP_SUMMARY"
+          echo '- Status: `PASSED (BOTH COURTS)`' >> "$GITHUB_STEP_SUMMARY"
+          echo '- SEALED_VERDICT_HASH: `${{ steps.seal.outputs.sealed_verdict }}`' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload sealed pack
         uses: actions/upload-artifact@v4
         with:
           name: sealed-forensic-court-pack-${{ github.run_id }}
