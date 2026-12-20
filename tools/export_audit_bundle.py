@@ -12,6 +12,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -70,6 +71,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional Ed25519 private key PEM to sign bundle_manifest.json",
     )
+    parser.add_argument("--isr", default=None, help="Optional ISR verdict from E2E check")
+    parser.add_argument("--pub-fp", default=None, help="Optional public key fingerprint")
     parser.add_argument(
         "--out",
         type=Path,
@@ -77,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Output .tar.gz bundle path",
     )
     args = parser.parse_args(argv)
+
+    repo_root = args.repo_root.resolve()
 
     if not args.passport.exists():
         print(f"ERROR: Passport file not found: {args.passport}", file=sys.stderr)
@@ -91,15 +96,16 @@ def main(argv: list[str] | None = None) -> int:
     verify_cmd = [
         sys.executable,
         "tools/standalone_verifier.py",
-        str(args.passport),
+        str(args.passport.resolve()),
         "--live-repo-root",
-        str(args.repo_root.resolve()),
+        str(repo_root),
     ]
     if args.witness_key_hex:
         verify_cmd.extend(["--witness-key-hex", args.witness_key_hex])
 
     verify_proc = subprocess.run(
         verify_cmd,
+        cwd=str(repo_root),
         text=True,
         capture_output=True,
         check=False,
@@ -136,11 +142,21 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
 
+        context_meta = {
+            "repository": os.getenv("GITHUB_REPOSITORY", "local"),
+            "commit_sha": os.getenv("GITHUB_SHA", "local"),
+            "run_id": os.getenv("GITHUB_RUN_ID", "local"),
+            "ref": os.getenv("GITHUB_REF", "local"),
+            "isr": args.isr or os.getenv("E2E_ISR"),
+            "pub_fp": args.pub_fp or os.getenv("E2E_PUB_FP"),
+        }
+
         manifest = {
             "bundle_format": "hailab.forensic_audit_bundle.v1",
             "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "verifier_valid": verify_proc.returncode == 0,
             "signed": args.signing_key_pem is not None,
+            "context": context_meta,
             "files": entries,
         }
         manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -165,7 +181,9 @@ def main(argv: list[str] | None = None) -> int:
             for item in archive_items:
                 tar.add(item, arcname=item.name)
 
+    bundle_sha = sha256_file(args.out)
     print(f"Audit bundle exported: {args.out} (verifier_exit_code={verify_proc.returncode})")
+    print(f"BUNDLE_SHA256={bundle_sha}")
     return verify_proc.returncode
 
 
