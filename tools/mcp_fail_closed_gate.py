@@ -521,9 +521,10 @@ def _append_execution_seal_record(
     path.parent.mkdir(parents=True, exist_ok=True)
     effective_timeout = max(0.1, float(lock_timeout_sec))
     resolved = path.resolve()
+    enriched_base = dict(record)
     with exclusive_ledger_lock(path, timeout_sec=effective_timeout):
         seal_seq, prev_seal_hash = _load_last_execution_seal_cached(resolved)
-        enriched = dict(record)
+        enriched = dict(enriched_base)
         enriched["seal_seq"] = seal_seq
         enriched["prev_seal_hash"] = prev_seal_hash
         enriched["seal_hash"] = compute_chained_seal_hash(
@@ -531,10 +532,10 @@ def _append_execution_seal_record(
             prev_seal_hash=prev_seal_hash,
             seal_seq=seal_seq,
         )
-        encoded = json.dumps(enriched, ensure_ascii=False) + "\n"
+        encoded = (json.dumps(enriched, ensure_ascii=False) + "\n").encode("utf-8")
         with path.open("a", encoding="utf-8") as f:
-            f.write(encoded)
-            f.flush()
+            f.buffer.write(encoded)
+            f.buffer.flush()
             if fsync_enabled:
                 os.fsync(f.fileno())
             st_after = os.fstat(f.fileno())
@@ -913,6 +914,7 @@ class FailClosedMCPGate:
         key_provider: KeyProvider | None = None,
         lock_timeout_sec: float = 15.0,
         execution_lock_timeout_sec: float = 15.0,
+        refusal_lock_timeout_sec: float | None = None,
         lock_dir: Path | None = None,
         watermark_path: Path | None = None,
         session_id: str | None = None,
@@ -935,6 +937,11 @@ class FailClosedMCPGate:
         self.execution_lock_timeout_sec = max(
             float(lock_timeout_sec),
             float(execution_lock_timeout_sec),
+        )
+        self.refusal_lock_timeout_sec = (
+            float(lock_timeout_sec)
+            if refusal_lock_timeout_sec is None
+            else float(refusal_lock_timeout_sec)
         )
         self.baseline_cache_ttl_sec = max(0.0, float(baseline_cache_ttl_sec))
         self.fsync_enabled = bool(fsync_enabled)
@@ -1004,7 +1011,7 @@ class FailClosedMCPGate:
         try:
             self.ledger = PersistentRefusalLedger(
                 self.ledger_path,
-                lock_timeout_sec=self.execution_lock_timeout_sec,
+                lock_timeout_sec=self.refusal_lock_timeout_sec,
                 lock_dir=lock_dir,
                 watermark_path=watermark_path,
                 fsync_enabled=self.fsync_enabled,
