@@ -87,13 +87,13 @@ PY
       - name: Publish court verdict to job summary
         if: always()
         run: |
-          {
-            echo "## Fail-Closed Forensic Court — Negative Proof"
-            echo "- ISR: \`${{ steps.e2e.outputs.isr }}\`"
-            echo "- PUB_FP: \`${{ steps.e2e.outputs.pub_fp }}\`"
-            echo "- SOURCE_VERDICT_HASH: \`${{ steps.e2e.outputs.source_verdict_hash }}\`"
-            echo "- EVIDENCE_PACK_VERDICT_HASH: \`${{ steps.e2e.outputs.verdict_hash }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ## Fail-Closed Forensic Court — Negative Proof
+          - ISR: `${{ steps.e2e.outputs.isr }}`
+          - PUB_FP: `${{ steps.e2e.outputs.pub_fp }}`
+          - SOURCE_VERDICT_HASH: `${{ steps.e2e.outputs.source_verdict_hash }}`
+          - EVIDENCE_PACK_VERDICT_HASH: `${{ steps.e2e.outputs.verdict_hash }}`
+          EOF
 
       - name: Verify evidence pack checksums
         if: always()
@@ -275,11 +275,11 @@ PY
 
       - name: Publish sealed court verdict summary
         run: |
-          {
-            echo "## Sealed Fail-Closed Forensic Court Verdict"
-            echo "- Status: \`PASSED (BOTH COURTS)\`"
-            echo "- SEALED_VERDICT_HASH: \`${{ steps.seal.outputs.sealed_verdict }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ## Sealed Fail-Closed Forensic Court Verdict
+          - Status: `PASSED (BOTH COURTS)`
+          - SEALED_VERDICT_HASH: `${{ steps.seal.outputs.sealed_verdict }}`
+          EOF
 
       - name: Upload sealed evidence pack
         uses: actions/upload-artifact@v4
