@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -397,6 +398,136 @@ def _load_last_execution_seal_cached(path: Path) -> tuple[int, str]:
     return next_seq, prev_hash
 
 
+class _GroupCommitEpoch:
+    __slots__ = ("done", "pending_count", "flushing", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.pending_count = 0
+        self.flushing = False
+        self.error: BaseException | None = None
+
+
+class GroupCommitSealWriter:
+    """
+    منسّق تجميع دفعي (Group Commit) لمزامنة أختام التنفيذ المتسلسلة عبر os.fsync
+    مع الحفاظ على الترتيب الصارم وسلامة السلاسل عبر العمليات.
+    """
+
+    def __init__(
+        self,
+        *,
+        batch_max_items: int = 16,
+        batch_window_sec: float = 0.005,
+    ) -> None:
+        self.batch_max_items = max(1, int(batch_max_items))
+        self.batch_window_sec = max(0.0, float(batch_window_sec))
+        self._lock = threading.Lock()
+        self._epochs: dict[Path, _GroupCommitEpoch] = {}
+
+    def append_and_sync(
+        self,
+        execution_ledger_path: Path,
+        record: dict[str, Any],
+        *,
+        lock_timeout_sec: float = 15.0,
+        fsync_enabled: bool = True,
+    ) -> dict[str, Any]:
+        path = Path(execution_ledger_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        effective_timeout = max(0.1, float(lock_timeout_sec))
+        resolved = path.resolve()
+        enriched_base = dict(record)
+
+        with exclusive_ledger_lock(path, timeout_sec=effective_timeout):
+            seal_seq, prev_seal_hash = _load_last_execution_seal_cached(resolved)
+            enriched = dict(enriched_base)
+            enriched["seal_seq"] = seal_seq
+            enriched["prev_seal_hash"] = prev_seal_hash
+            enriched["seal_hash"] = compute_chained_seal_hash(
+                enriched,
+                prev_seal_hash=prev_seal_hash,
+                seal_seq=seal_seq,
+            )
+            encoded = (json.dumps(enriched, ensure_ascii=False) + "\n").encode("utf-8")
+
+            epoch: _GroupCommitEpoch | None = None
+            is_leader = False
+            should_flush_now = False
+
+            if fsync_enabled:
+                with self._lock:
+                    epoch = self._epochs.get(resolved)
+                    if epoch is None or epoch.flushing:
+                        epoch = _GroupCommitEpoch()
+                        self._epochs[resolved] = epoch
+                        is_leader = True
+                    epoch.pending_count += 1
+                    if epoch.pending_count >= self.batch_max_items:
+                        should_flush_now = True
+                        epoch.flushing = True
+
+            with path.open("a", encoding="utf-8") as f:
+                f.buffer.write(encoded)
+                f.buffer.flush()
+                st_after = os.fstat(f.fileno())
+
+                if fsync_enabled and epoch is not None:
+                    if is_leader and not should_flush_now and self.batch_window_sec > 0.0:
+                        deadline = time.monotonic() + self.batch_window_sec
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0.0:
+                                break
+                            with self._lock:
+                                if epoch.pending_count >= self.batch_max_items or epoch.flushing:
+                                    break
+                            time.sleep(min(remaining, 0.0005))
+
+                    should_run_fsync = False
+                    with self._lock:
+                        if not epoch.flushing:
+                            epoch.flushing = True
+                            should_run_fsync = True
+                        elif is_leader:
+                            should_run_fsync = True
+
+                    if should_run_fsync:
+                        try:
+                            os.fsync(f.fileno())
+                        except BaseException as exc:
+                            with self._lock:
+                                epoch.error = exc
+                                epoch.done.set()
+                                if self._epochs.get(resolved) is epoch:
+                                    self._epochs.pop(resolved, None)
+                            raise
+                        else:
+                            with self._lock:
+                                epoch.done.set()
+                                if self._epochs.get(resolved) is epoch:
+                                    self._epochs.pop(resolved, None)
+
+            with _SEAL_CHAIN_STATE_LOCK:
+                _SEAL_CHAIN_CACHE[resolved] = (
+                    int(st_after.st_ino),
+                    int(st_after.st_size),
+                    int(st_after.st_mtime_ns),
+                    seal_seq + 1,
+                    enriched["seal_hash"],
+                )
+
+        if fsync_enabled and epoch is not None:
+            epoch.done.wait()
+            if epoch.error is not None:
+                raise epoch.error
+
+        return enriched
+
+
+_DEFAULT_SEAL_WRITER = GroupCommitSealWriter()
+
+
 def _build_binding_payload(
     *,
     commitment_id: str,
@@ -516,38 +647,15 @@ def _append_execution_seal_record(
     *,
     lock_timeout_sec: float = 15.0,
     fsync_enabled: bool = True,
+    seal_writer: GroupCommitSealWriter | None = None,
 ) -> dict[str, Any]:
-    path = Path(execution_ledger_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    effective_timeout = max(0.1, float(lock_timeout_sec))
-    resolved = path.resolve()
-    enriched_base = dict(record)
-    with exclusive_ledger_lock(path, timeout_sec=effective_timeout):
-        seal_seq, prev_seal_hash = _load_last_execution_seal_cached(resolved)
-        enriched = dict(enriched_base)
-        enriched["seal_seq"] = seal_seq
-        enriched["prev_seal_hash"] = prev_seal_hash
-        enriched["seal_hash"] = compute_chained_seal_hash(
-            enriched,
-            prev_seal_hash=prev_seal_hash,
-            seal_seq=seal_seq,
-        )
-        encoded = (json.dumps(enriched, ensure_ascii=False) + "\n").encode("utf-8")
-        with path.open("a", encoding="utf-8") as f:
-            f.buffer.write(encoded)
-            f.buffer.flush()
-            if fsync_enabled:
-                os.fsync(f.fileno())
-            st_after = os.fstat(f.fileno())
-        with _SEAL_CHAIN_STATE_LOCK:
-            _SEAL_CHAIN_CACHE[resolved] = (
-                int(st_after.st_ino),
-                int(st_after.st_size),
-                int(st_after.st_mtime_ns),
-                seal_seq + 1,
-                enriched["seal_hash"],
-            )
-        return enriched
+    writer = seal_writer if seal_writer is not None else _DEFAULT_SEAL_WRITER
+    return writer.append_and_sync(
+        execution_ledger_path,
+        record,
+        lock_timeout_sec=lock_timeout_sec,
+        fsync_enabled=fsync_enabled,
+    )
 
 
 def _compute_policy_sha256(policy_obj: dict[str, Any]) -> str:
@@ -920,6 +1028,8 @@ class FailClosedMCPGate:
         session_id: str | None = None,
         baseline_cache_ttl_sec: float = 0.25,
         fsync_enabled: bool = True,
+        seal_batch_max_items: int = 16,
+        seal_batch_window_sec: float = 0.005,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.ledger_path = Path(ledger_path)
@@ -945,6 +1055,10 @@ class FailClosedMCPGate:
         )
         self.baseline_cache_ttl_sec = max(0.0, float(baseline_cache_ttl_sec))
         self.fsync_enabled = bool(fsync_enabled)
+        self._seal_writer = GroupCommitSealWriter(
+            batch_max_items=seal_batch_max_items,
+            batch_window_sec=seal_batch_window_sec,
+        )
 
         self.ledger: PersistentRefusalLedger | None = None
         self.ledger_corrupted = False
@@ -1658,6 +1772,7 @@ class FailClosedMCPGate:
                     seal_record,
                     lock_timeout_sec=self.execution_lock_timeout_sec,
                     fsync_enabled=self.fsync_enabled,
+                    seal_writer=self._seal_writer,
                 )
                 chained_meta = {
                     "seal_seq": persisted_rec["seal_seq"],
@@ -1887,6 +2002,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip os.fsync on ledger appends (faster benchmarks; weaker crash durability)",
     )
+    parser.add_argument(
+        "--seal-batch-size",
+        type=int,
+        default=16,
+        help="Max execution seals coalesced per group-commit fsync epoch",
+    )
+    parser.add_argument(
+        "--seal-batch-window-ms",
+        type=float,
+        default=5.0,
+        help="Group-commit wait window (ms) before leader triggers os.fsync",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1918,6 +2045,8 @@ def main(argv: list[str] | None = None) -> int:
         key_provider=provider,
         execution_lock_timeout_sec=args.execution_lock_timeout,
         fsync_enabled=not args.no_fsync,
+        seal_batch_max_items=args.seal_batch_size,
+        seal_batch_window_sec=args.seal_batch_window_ms / 1000.0,
     )
 
     for raw_line in sys.stdin:
