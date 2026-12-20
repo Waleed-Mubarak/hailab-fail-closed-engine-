@@ -22,10 +22,18 @@ jobs:
       - name: Install deps
         run: |
           set -euo pipefail
-          python3 -m pip install --upgrade pip
-          if [ -f requirements.lock ]; then pip install --require-hashes -r requirements.lock
-          elif [ -f requirements.txt ]; then pip install -r requirements.txt
-          else pip install "cryptography>=42.0,<46.0"; fi
+          PY_BIN="$(command -v python3)"
+          echo "PWD=$(pwd)"
+          echo "PY_BIN=$PY_BIN"
+          "$PY_BIN" -m pip --version
+          "$PY_BIN" -m pip install --upgrade pip
+          if [ -f requirements.lock ]; then
+            "$PY_BIN" -m pip install --require-hashes -r requirements.lock
+          elif [ -f requirements.txt ]; then
+            "$PY_BIN" -m pip install -r requirements.txt
+          fi
+          "$PY_BIN" -c "import cryptography" 2>/dev/null || "$PY_BIN" -m pip install "cryptography>=42.0,<46.0"
+          "$PY_BIN" -c "import cryptography; from cryptography.exceptions import InvalidSignature; print(cryptography.__version__)"
       - name: Syntax check
         run: |
           set -euo pipefail
@@ -88,10 +96,18 @@ jobs:
       - name: Install deps
         run: |
           set -euo pipefail
-          python3 -m pip install --upgrade pip
-          if [ -f requirements.lock ]; then pip install --require-hashes -r requirements.lock
-          elif [ -f requirements.txt ]; then pip install -r requirements.txt
-          else pip install "cryptography>=42.0,<46.0"; fi
+          PY_BIN="$(command -v python3)"
+          echo "PWD=$(pwd)"
+          echo "PY_BIN=$PY_BIN"
+          "$PY_BIN" -m pip --version
+          "$PY_BIN" -m pip install --upgrade pip
+          if [ -f requirements.lock ]; then
+            "$PY_BIN" -m pip install --require-hashes -r requirements.lock
+          elif [ -f requirements.txt ]; then
+            "$PY_BIN" -m pip install -r requirements.txt
+          fi
+          "$PY_BIN" -c "import cryptography" 2>/dev/null || "$PY_BIN" -m pip install "cryptography>=42.0,<46.0"
+          "$PY_BIN" -c "import cryptography; from cryptography.exceptions import InvalidSignature; print(cryptography.__version__)"
       - name: Run fault suites
         run: |
           set -euo pipefail
@@ -157,7 +173,9 @@ jobs:
           echo '- Status: `PASSED (BOTH COURTS)`' >> "$GITHUB_STEP_SUMMARY"
           echo '- SEALED_VERDICT_HASH: `${{ steps.seal.outputs.sealed_verdict }}`' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload sealed pack
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sealed-forensic-court-pack-${{ github.run_id }}
           path: court_logs/evidence_pack/
+          if-no-files-found: ignore
