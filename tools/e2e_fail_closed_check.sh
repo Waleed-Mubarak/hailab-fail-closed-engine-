@@ -197,13 +197,17 @@ set -e
 test "$RC_BUNDLE_TAMPERED" -ne 0
 
 ISR_STATUS="SKIPPED"
-SEALS_CANDIDATE="$(find "$BUNDLE_EXTRACT" -name '*seal*.jsonl' | head -n 1 || true)"
+SEALS_CANDIDATE="$(find "$BUNDLE_EXTRACT" -type f \( -name '*seal*.jsonl' -o -name 'refusal_ledger.jsonl' \) | head -n 1 || true)"
 if [ -f "$REPO_ROOT/tools/impossible_state_reader.py" ] && [ -n "$SEALS_CANDIDATE" ]; then
-  PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tools/impossible_state_reader.py" \
-    "$SEALS_CANDIDATE" \
-    --json \
-    --fail-on-contradiction >/dev/null
-  ISR_STATUS="CONSISTENT"
+  ISR_JSON="$(
+    PYTHONPATH="$REPO_ROOT" python3 "$REPO_ROOT/tools/impossible_state_reader.py" \
+      "$SEALS_CANDIDATE" \
+      --json \
+      --fail-on-contradiction
+  )"
+  ISR_STATUS="$(
+    printf '%s' "$ISR_JSON" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d.get("verdict") or "CONSISTENT")'
+  )"
 fi
 
 echo "[7/7] Checking GRC KRI report on healthy and corrupted ledgers..."
