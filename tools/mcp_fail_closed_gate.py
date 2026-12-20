@@ -411,14 +411,14 @@ class _GroupCommitEpoch:
 class GroupCommitSealWriter:
     """
     منسّق تجميع دفعي (Group Commit) لمزامنة أختام التنفيذ المتسلسلة عبر os.fsync
-    مع الحفاظ على الترتيب الصارم وسلامة السلاسل عبر العمليات.
+    مع تحرير exclusive_ledger_lock قبل انتظار النافذة أو تنفيذ المزامنة.
     """
 
     def __init__(
         self,
         *,
-        batch_max_items: int = 16,
-        batch_window_sec: float = 0.005,
+        batch_max_items: int = 32,
+        batch_window_sec: float = 0.002,
     ) -> None:
         self.batch_max_items = max(1, int(batch_max_items))
         self.batch_window_sec = max(0.0, float(batch_window_sec))
@@ -439,6 +439,11 @@ class GroupCommitSealWriter:
         resolved = path.resolve()
         enriched_base = dict(record)
 
+        epoch: _GroupCommitEpoch | None = None
+        is_leader = False
+        should_flush_now = False
+        fsync_fd: int | None = None
+
         with exclusive_ledger_lock(path, timeout_sec=effective_timeout):
             seal_seq, prev_seal_hash = _load_last_execution_seal_cached(resolved)
             enriched = dict(enriched_base)
@@ -450,10 +455,6 @@ class GroupCommitSealWriter:
                 seal_seq=seal_seq,
             )
             encoded = (json.dumps(enriched, ensure_ascii=False) + "\n").encode("utf-8")
-
-            epoch: _GroupCommitEpoch | None = None
-            is_leader = False
-            should_flush_now = False
 
             if fsync_enabled:
                 with self._lock:
@@ -471,42 +472,8 @@ class GroupCommitSealWriter:
                 f.buffer.write(encoded)
                 f.buffer.flush()
                 st_after = os.fstat(f.fileno())
-
-                if fsync_enabled and epoch is not None:
-                    if is_leader and not should_flush_now and self.batch_window_sec > 0.0:
-                        deadline = time.monotonic() + self.batch_window_sec
-                        while True:
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0.0:
-                                break
-                            with self._lock:
-                                if epoch.pending_count >= self.batch_max_items or epoch.flushing:
-                                    break
-                            time.sleep(min(remaining, 0.0005))
-
-                    should_run_fsync = False
-                    with self._lock:
-                        if not epoch.flushing:
-                            epoch.flushing = True
-                            should_run_fsync = True
-                        elif is_leader:
-                            should_run_fsync = True
-
-                    if should_run_fsync:
-                        try:
-                            os.fsync(f.fileno())
-                        except BaseException as exc:
-                            with self._lock:
-                                epoch.error = exc
-                                epoch.done.set()
-                                if self._epochs.get(resolved) is epoch:
-                                    self._epochs.pop(resolved, None)
-                            raise
-                        else:
-                            with self._lock:
-                                epoch.done.set()
-                                if self._epochs.get(resolved) is epoch:
-                                    self._epochs.pop(resolved, None)
+                if fsync_enabled:
+                    fsync_fd = os.dup(f.fileno())
 
             with _SEAL_CHAIN_STATE_LOCK:
                 _SEAL_CHAIN_CACHE[resolved] = (
@@ -518,9 +485,48 @@ class GroupCommitSealWriter:
                 )
 
         if fsync_enabled and epoch is not None:
-            epoch.done.wait()
-            if epoch.error is not None:
-                raise epoch.error
+            try:
+                if is_leader and not should_flush_now and self.batch_window_sec > 0.0:
+                    deadline = time.monotonic() + self.batch_window_sec
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        with self._lock:
+                            if epoch.pending_count >= self.batch_max_items or epoch.flushing:
+                                break
+                        time.sleep(min(remaining, 0.00025))
+
+                should_run_fsync = False
+                with self._lock:
+                    if not epoch.flushing:
+                        epoch.flushing = True
+                        should_run_fsync = True
+                    elif is_leader:
+                        should_run_fsync = True
+
+                if should_run_fsync and fsync_fd is not None:
+                    try:
+                        os.fsync(fsync_fd)
+                    except BaseException as exc:
+                        with self._lock:
+                            epoch.error = exc
+                            epoch.done.set()
+                            if self._epochs.get(resolved) is epoch:
+                                self._epochs.pop(resolved, None)
+                        raise
+                    else:
+                        with self._lock:
+                            epoch.done.set()
+                            if self._epochs.get(resolved) is epoch:
+                                self._epochs.pop(resolved, None)
+
+                epoch.done.wait()
+                if epoch.error is not None:
+                    raise epoch.error
+            finally:
+                if fsync_fd is not None:
+                    os.close(fsync_fd)
 
         return enriched
 
@@ -1028,8 +1034,8 @@ class FailClosedMCPGate:
         session_id: str | None = None,
         baseline_cache_ttl_sec: float = 0.25,
         fsync_enabled: bool = True,
-        seal_batch_max_items: int = 16,
-        seal_batch_window_sec: float = 0.005,
+        seal_batch_max_items: int = 32,
+        seal_batch_window_sec: float = 0.002,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.ledger_path = Path(ledger_path)
@@ -2005,13 +2011,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--seal-batch-size",
         type=int,
-        default=16,
+        default=32,
         help="Max execution seals coalesced per group-commit fsync epoch",
     )
     parser.add_argument(
         "--seal-batch-window-ms",
         type=float,
-        default=5.0,
+        default=2.0,
         help="Group-commit wait window (ms) before leader triggers os.fsync",
     )
     args = parser.parse_args(argv)
