@@ -1,0 +1,11 @@
+# Auto-generated hash-pinned lockfile for ubuntu-latest (Python 3.11 / x86_64)
+# Install with: pip install --require-hashes -r requirements.lock
+
+cffi==2.1.1 \
+ --hash=sha256:34e261f78cb6ceaaa36f42f2613f4380d94d9c759a9c73c769ee6e0247364632
+
+cryptography==45.0.7 \
+ --hash=sha256:577470e39e60a6cd7780793202e63536026d9b8641de011ed9d8174da9ca5339
+
+pycparser==3.12 \
+ --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
