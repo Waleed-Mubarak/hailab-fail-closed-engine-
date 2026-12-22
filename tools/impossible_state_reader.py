@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Impossible State Reader for Fail-Closed Ledgers and Execution Seals.
-Detects causal breaks, claim-vs-evidence contradictions, and cumulative drift.
+Detects causal breaks, claim-vs-evidence contradictions, cumulative drift,
+and cross-ledger split-brain forks.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ CONTRADICTION_ANOMALY_TYPES: set[str] = {
     "CLAIM_EVIDENCE_SEAL_HASH_CONTRADICTION",
     "IMPOSSIBLE_COMMITMENT_REUSE",
     "CALLER_CONTEXT_HASH_CONTRADICTION",
+    "SPLIT_BRAIN_SEAL_FORK",
 }
 
 DRIFT_ANOMALY_TYPES: set[str] = {
@@ -291,6 +293,102 @@ def analyze_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         "impossibility_score": impossibility_score,
         "verdict": verdict,
         "anomalies": anomalies,
+    }
+
+
+def analyze_ledger_pair(
+    records_a: list[dict[str, Any]],
+    records_b: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Cross-ledger ISR check with explicit branch attribution and isolated
+    split-brain verdict so intra-branch scores do not mask cross-branch forks.
+    """
+    report_a = analyze_records(records_a)
+    report_b = analyze_records(records_b)
+
+    tagged_a = [{**item, "branch": "A"} for item in report_a["anomalies"]]
+    tagged_b = [{**item, "branch": "B"} for item in report_b["anomalies"]]
+
+    cross_anomalies: list[dict[str, Any]] = []
+    cross_score = 0.0
+
+    by_seq_a = {
+        rec["seal_seq"]: rec
+        for rec in records_a
+        if _is_strict_int(rec.get("seal_seq")) and isinstance(rec.get("seal_hash"), str)
+    }
+    by_seq_b = {
+        rec["seal_seq"]: rec
+        for rec in records_b
+        if _is_strict_int(rec.get("seal_seq")) and isinstance(rec.get("seal_hash"), str)
+    }
+
+    for seq in sorted(set(by_seq_a) & set(by_seq_b)):
+        rec_a = by_seq_a[seq]
+        rec_b = by_seq_b[seq]
+        if rec_a.get("prev_seal_hash") == rec_b.get("prev_seal_hash") and rec_a.get("seal_hash") != rec_b.get("seal_hash"):
+            cross_anomalies.append({
+                "type": "SPLIT_BRAIN_SEAL_FORK",
+                "severity": "CRITICAL",
+                "branch": "CROSS",
+                "line": seq,
+                "detail": (
+                    f"divergent seal_hash at seal_seq={seq} from identical "
+                    f"prev_seal_hash={rec_a.get('prev_seal_hash')}"
+                ),
+            })
+            cross_score += 45.0
+
+    commits_a = {
+        r["commitment_id"]
+        for r in records_a
+        if isinstance(r.get("commitment_id"), str) and r["commitment_id"]
+    }
+    commits_b = {
+        r["commitment_id"]
+        for r in records_b
+        if isinstance(r.get("commitment_id"), str) and r["commitment_id"]
+    }
+    for cid in sorted(commits_a & commits_b):
+        cross_anomalies.append({
+            "type": "IMPOSSIBLE_COMMITMENT_REUSE",
+            "severity": "CRITICAL",
+            "branch": "CROSS",
+            "line": 0,
+            "detail": f"commitment_id '{cid}' appeared in both branches",
+        })
+        cross_score += 45.0
+
+    merged = [*tagged_a, *tagged_b, *cross_anomalies]
+    cross_score_capped, cross_verdict = _recompute_verdict(cross_anomalies, cross_score)
+    contradictions_count, drift_signals_count = _summarize_anomaly_counts(merged)
+
+    branch_verdicts = {report_a["verdict"], report_b["verdict"]}
+    if "IMPOSSIBLE_CONTRADICTION" in branch_verdicts or cross_verdict == "IMPOSSIBLE_CONTRADICTION":
+        pair_verdict = "IMPOSSIBLE_CONTRADICTION"
+    elif "ANOMALOUS_DRIFT" in branch_verdicts or cross_verdict == "ANOMALOUS_DRIFT":
+        pair_verdict = "ANOMALOUS_DRIFT"
+    else:
+        pair_verdict = "CONSISTENT"
+
+    return {
+        "branch_a_verdict": report_a["verdict"],
+        "branch_b_verdict": report_b["verdict"],
+        "cross_branch_verdict": cross_verdict,
+        "cross_branch_score": cross_score_capped,
+        "pair_verdict": pair_verdict,
+        "records_analyzed": len(records_a) + len(records_b),
+        "anomalies_count": len(merged),
+        "contradictions_count": contradictions_count,
+        "drift_signals_count": drift_signals_count,
+        "impossibility_score": max(
+            float(report_a["impossibility_score"]),
+            float(report_b["impossibility_score"]),
+            cross_score_capped,
+        ),
+        "verdict": pair_verdict,
+        "anomalies": merged,
     }
 
 
