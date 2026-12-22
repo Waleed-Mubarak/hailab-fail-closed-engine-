@@ -7,7 +7,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.impossible_state_reader import analyze_jsonl_file, analyze_records
+from tools.impossible_state_reader import (
+    analyze_jsonl_file,
+    analyze_ledger_pair,
+    analyze_records,
+)
 from tools.mcp_fail_closed_gate import GENESIS_SEAL_HASH, compute_chained_seal_hash
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -200,6 +204,69 @@ class TestImpossibleStateReader(unittest.TestCase):
             types = {a["type"] for a in report["anomalies"]}
             self.assertIn("MALFORMED_STREAM_LINE", types)
             self.assertNotEqual(report["verdict"], "CONSISTENT")
+
+    def test_ledger_pair_detects_split_brain_fork_with_branch_attribution(self) -> None:
+        base_a = _make_valid_seal_record(
+            seal_seq=0,
+            prev_seal_hash=GENESIS_SEAL_HASH,
+            commitment_id="commit-a-0",
+            caller_id="relay-a",
+        )
+        base_b = _make_valid_seal_record(
+            seal_seq=0,
+            prev_seal_hash=GENESIS_SEAL_HASH,
+            commitment_id="commit-b-0",
+            caller_id="relay-b",
+        )
+        fork_a = _make_valid_seal_record(
+            seal_seq=1,
+            prev_seal_hash=base_a["seal_hash"],
+            commitment_id="commit-a-1",
+            caller_id="relay-a",
+            execution_hmac="1" * 64,
+        )
+        fork_b = _make_valid_seal_record(
+            seal_seq=1,
+            prev_seal_hash=base_a["seal_hash"],
+            commitment_id="commit-b-1",
+            caller_id="relay-b",
+            execution_hmac="2" * 64,
+        )
+
+        report = analyze_ledger_pair([base_a, fork_a], [base_b, fork_b])
+        self.assertEqual(report["branch_a_verdict"], "CONSISTENT")
+        self.assertEqual(report["branch_b_verdict"], "CONSISTENT")
+        self.assertEqual(report["cross_branch_verdict"], "IMPOSSIBLE_CONTRADICTION")
+        self.assertEqual(report["pair_verdict"], "IMPOSSIBLE_CONTRADICTION")
+        self.assertTrue(
+            any(
+                a.get("type") == "SPLIT_BRAIN_SEAL_FORK" and a.get("branch") == "CROSS"
+                for a in report["anomalies"]
+            )
+        )
+
+    def test_ledger_pair_detects_cross_branch_commitment_reuse(self) -> None:
+        a0 = _make_valid_seal_record(
+            seal_seq=0,
+            prev_seal_hash=GENESIS_SEAL_HASH,
+            commitment_id="shared-commit-x",
+            caller_id="relay-a",
+        )
+        b0 = _make_valid_seal_record(
+            seal_seq=0,
+            prev_seal_hash=GENESIS_SEAL_HASH,
+            commitment_id="shared-commit-x",
+            caller_id="relay-b",
+        )
+
+        report = analyze_ledger_pair([a0], [b0])
+        self.assertEqual(report["cross_branch_verdict"], "IMPOSSIBLE_CONTRADICTION")
+        self.assertTrue(
+            any(
+                a.get("type") == "IMPOSSIBLE_COMMITMENT_REUSE" and a.get("branch") == "CROSS"
+                for a in report["anomalies"]
+            )
+        )
 
 
 if __name__ == "__main__":
