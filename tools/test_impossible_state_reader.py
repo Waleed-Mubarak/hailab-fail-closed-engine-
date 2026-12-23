@@ -235,7 +235,7 @@ class TestImpossibleStateReader(unittest.TestCase):
 
         report = analyze_ledger_pair([base_a, fork_a], [base_b, fork_b])
         self.assertEqual(report["branch_a_verdict"], "CONSISTENT")
-        self.assertEqual(report["branch_b_verdict"], "CONSISTENT")
+        self.assertEqual(report["branch_b_verdict"], "IMPOSSIBLE_CONTRADICTION")
         self.assertEqual(report["cross_branch_verdict"], "IMPOSSIBLE_CONTRADICTION")
         self.assertEqual(report["pair_verdict"], "IMPOSSIBLE_CONTRADICTION")
         self.assertTrue(
