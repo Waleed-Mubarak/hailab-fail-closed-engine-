@@ -87,6 +87,12 @@ sudo ip netns exec "$NS_B" ip link set lo up
 sudo ip netns exec "$NS_A" ip link set "$VETH_A" up
 sudo ip netns exec "$NS_B" ip link set "$VETH_B" up
 
+# تثبيت مدخلات ARP ثابتة قبل حقن فقدان الحزم لمنع فشل حل العناوين (No route to host)
+MAC_A="$(sudo ip netns exec "$NS_A" cat /sys/class/net/"$VETH_A"/address)"
+MAC_B="$(sudo ip netns exec "$NS_B" cat /sys/class/net/"$VETH_B"/address)"
+sudo ip netns exec "$NS_A" ip neigh replace 10.200.1.2 lladdr "$MAC_B" nud permanent dev "$VETH_A"
+sudo ip netns exec "$NS_B" ip neigh replace 10.200.1.1 lladdr "$MAC_A" nud permanent dev "$VETH_B"
+
 # حقن فقدان حزم وتأخير وإعادة ترتيب حقيقية
 sudo ip netns exec "$NS_A" tc qdisc add dev "$VETH_A" root netem loss 95% delay 450ms reorder 25%
 sudo ip netns exec "$NS_A" ping -c 4 -W 1 10.200.1.2 > "$OUT_DIR/ping_degraded.txt" 2>&1 || true
@@ -128,7 +134,7 @@ srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("10.200.1.2", port))
 srv.listen(1)
-srv.settimeout(25.0)
+srv.settimeout(35.0)
 try:
     conn, _ = srv.accept()
     with conn, open(dest, "wb") as fh:
@@ -142,14 +148,13 @@ sleep 0.4
 
 WIRE_OK=0
 WIRE_ERR=""
-WIRE_LAT_MS=0
 if sudo ip netns exec "$NS_A" python3 - <<'PY' "$PORT" "$TMP_WIRE_DIR/b_branch.jsonl" > "$OUT_DIR/wire_send.json" 2>&1
 import json, socket, sys, time
 port, src = int(sys.argv[1]), sys.argv[2]
 payload = open(src, "rb").read()
 t0 = time.perf_counter()
 last_err = ""
-for attempt in range(1, 13):
+for attempt in range(1, 21):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(4.0)
     try:
@@ -164,7 +169,7 @@ for attempt in range(1, 13):
         time.sleep(0.5)
     finally:
         s.close()
-print(json.dumps({"delivered": False, "attempts": 12, "error": last_err}))
+print(json.dumps({"delivered": False, "attempts": 20, "error": last_err}))
 sys.exit(1)
 PY
 then
@@ -181,13 +186,14 @@ sudo ip netns exec "$NS_A" ip link set "$VETH_A" down
 sudo ip netns exec "$NS_A" ip -s link show dev "$VETH_A" > "$OUT_DIR/link_down_stats.txt"
 sudo ip netns exec "$NS_A" ip link set "$VETH_A" up
 
-PYTHONPATH="$REPO_ROOT" python3 - <<'PY' "$TMP_WIRE_DIR" "$WIRE_OK" > "$OUT_DIR/live_pair_check.json"
+PYTHONPATH="$REPO_ROOT" python3 - <<'PY' "$TMP_WIRE_DIR" "$WIRE_OK" "$WIRE_ERR" > "$OUT_DIR/live_pair_check.json"
 import json, sys
 from pathlib import Path
 from tools.impossible_state_reader import analyze_jsonl_file, analyze_ledger_pair
 
 wire_dir = Path(sys.argv[1])
 wire_ok = sys.argv[2] == "1"
+wire_err = sys.argv[3]
 a_records = analyze_jsonl_file(wire_dir / "a.jsonl").get("records", [])
 recv_path = wire_dir / "received_b.jsonl"
 b_records = analyze_jsonl_file(recv_path).get("records", []) if recv_path.is_file() and recv_path.stat().st_size > 0 else []
@@ -213,6 +219,7 @@ else:
     out = {
         "wire_delivered": wire_ok,
         "wire_telemetry": wire_meta,
+        "wire_error": wire_err,
         "pair_verdict": "WIRE_INCOMPLETE",
         "cross_branch_verdict": "WIRE_INCOMPLETE",
         "anomalies_count": None,
@@ -220,7 +227,6 @@ else:
 print(json.dumps(out, indent=2))
 PY
 
-# إزالة المجلد المؤقت الداخلي قبل توليد المانيفست النهائي
 rm -rf "$TMP_WIRE_DIR"
 
 (
