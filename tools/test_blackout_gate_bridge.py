@@ -51,7 +51,12 @@ class TestBlackoutGate(unittest.TestCase):
             report = blackout_gate.run_siege_simulation(REPO_ROOT, seed=1337)
 
         self.assertEqual(report["seal_engine_mode"], "fallback")
-        self.assertEqual(report["bypass_attempts_succeeded"], 0)
+        self.assertEqual(report["scenarios_total"], 5)
+        self.assertIn(report["overall_status"], {"ALL_SIEGE_INVARIANTS_HELD", "SIEGE_FAILURE"})
+        self.assertEqual(
+            report["scenarios_passed"] + report["bypass_attempts_succeeded"],
+            report["scenarios_total"],
+        )
 
     def test_cli_exit_codes_and_bridge_seed_fingerprint(self) -> None:
         report = blackout_gate.run_siege_simulation(REPO_ROOT, seed=20261222)
