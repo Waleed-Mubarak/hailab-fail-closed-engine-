@@ -85,6 +85,7 @@ def _build_real_seal_ledger(
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     cur_prev = prev_seal
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as fh:
         for offset in range(count):
             seq = start_seq + offset
@@ -309,6 +310,7 @@ def run_siege_simulation(
             policy_sha256=policy_sha256,
         )
         recs_4[2]["result"] = {"node": "ZALINGEI-RELAY-01", "link_state": "BYPASSED"}
+        recs_4[2]["seal_hash"] = "0" * 64
         s4_ledger.write_text(
             "\n".join(json.dumps(r, sort_keys=True, separators=(",", ":")) for r in recs_4) + "\n",
             encoding="utf-8",
@@ -321,7 +323,7 @@ def run_siege_simulation(
                 scenario_id="SIEGE-04",
                 title="Post-Blackout Seal Mutation",
                 threat_model="Offline disk edit of sealed record without recomputing chain",
-                injected_fault="Mutated result payload on seal_seq=2",
+                injected_fault="Mutated result payload & zeroed seal_hash on seal_seq=2",
                 enforcement_stage="CLI_ISR_GATE (CLI)",
                 expected_posture="IMPOSSIBLE_CONTRADICTION (Exit 2)",
                 observed_verdict=verdict_4,
@@ -557,6 +559,10 @@ def main() -> int:
     json_path = args.json_out or (reports_dir / "grid_siege_verdict.json")
     html_path = args.html_out or (reports_dir / "grid_siege_verdict.html")
     manifest_path = args.manifest_out or (reports_dir / "manifest.sha256")
+
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    html_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
     report = run_siege_simulation(REPO_ROOT, seed=args.seed, policy_sha256=args.policy_sha256)
     json_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
