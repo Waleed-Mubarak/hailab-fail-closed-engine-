@@ -24,7 +24,6 @@ cleanup() {
     kill "$LISTEN_PID" 2>/dev/null || true
     wait "$LISTEN_PID" 2>/dev/null || true
   fi
-  # تنظيف بدون تعليق إذا انتهت مهلة sudo
   sudo -n ip netns exec "$NS_A" tc qdisc del dev "$VETH_A" root 2>/dev/null || true
   sudo -n ip netns exec "$NS_A" ip link set "$VETH_A" down 2>/dev/null || true
   sudo -n ip netns exec "$NS_B" ip link set "$VETH_B" down 2>/dev/null || true
@@ -135,28 +134,62 @@ branch_path.write_bytes(payload)
 PY
 
 PORT=18443
-sudo ip netns exec "$NS_B" python3 - <<'PY' "$PORT" "$TMP_WIRE_DIR/received_b.jsonl" &
-import socket, sys
-port, dest = int(sys.argv[1]), sys.argv[2]
+READY_FILE="${TMP_WIRE_DIR}/listener.ready"
+RECV_ERR_FILE="${OUT_DIR}/wire_recv_error.txt"
+: > "$RECV_ERR_FILE"
+rm -f "$READY_FILE"
+
+sudo ip netns exec "$NS_B" python3 - <<'PY' "$PORT" "$TMP_WIRE_DIR/received_b.jsonl" "$READY_FILE" "$RECV_ERR_FILE" &
+import os, socket, sys, traceback
+
+port, dest, ready_file, err_file = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("10.200.1.2", port))
-srv.listen(1)
-srv.settimeout(35.0)
 try:
-    conn, _ = srv.accept()
+    srv.bind(("10.200.1.2", port))
+    srv.listen(1)
+    srv.settimeout(60.0)
+    tmp_ready = f"{ready_file}.tmp"
+    with open(tmp_ready, "w", encoding="utf-8") as rf:
+        rf.write("READY\n")
+    os.replace(tmp_ready, ready_file)
+
+    conn, addr = srv.accept()
+    total = 0
     with conn, open(dest, "wb") as fh:
+        conn.settimeout(15.0)
         while chunk := conn.recv(4096):
             fh.write(chunk)
+            total += len(chunk)
+    with open(err_file, "a", encoding="utf-8") as ef:
+        ef.write(f"ACCEPTED_FROM={addr} BYTES_RECEIVED={total}\n")
+except Exception:
+    with open(err_file, "a", encoding="utf-8") as ef:
+        ef.write(traceback.format_exc())
+    sys.exit(1)
 finally:
     srv.close()
 PY
 LISTEN_PID=$!
-sleep 0.4
+
+READY_OK=0
+for _ in $(seq 1 50); do
+  if [ -f "$READY_FILE" ]; then
+    READY_OK=1
+    break
+  fi
+  if ! kill -0 "$LISTEN_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
 
 WIRE_OK=0
 WIRE_ERR=""
-if sudo ip netns exec "$NS_A" python3 - <<'PY' "$PORT" "$TMP_WIRE_DIR/b_branch.jsonl" > "$OUT_DIR/wire_send.json" 2>&1
+if [ "$READY_OK" -ne 1 ]; then
+  WIRE_ERR="listener_not_ready"
+  printf '{"delivered":false,"attempts":0,"error":"listener_not_ready"}\n' > "$OUT_DIR/wire_send.json"
+elif sudo ip netns exec "$NS_A" python3 - <<'PY' "$PORT" "$TMP_WIRE_DIR/b_branch.jsonl" > "$OUT_DIR/wire_send.json" 2>&1
 import json, socket, sys, time
 port, src = int(sys.argv[1]), sys.argv[2]
 payload = open(src, "rb").read()
@@ -164,7 +197,7 @@ t0 = time.perf_counter()
 last_err = ""
 for attempt in range(1, 21):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(4.0)
+    s.settimeout(5.0)
     try:
         s.connect(("10.200.1.2", port))
         s.sendall(payload)
@@ -193,7 +226,7 @@ sudo ip netns exec "$NS_A" ip link set "$VETH_A" down
 sudo ip netns exec "$NS_A" ip -s link show dev "$VETH_A" > "$OUT_DIR/link_down_stats.txt"
 sudo ip netns exec "$NS_A" ip link set "$VETH_A" up
 
-PYTHONPATH="$REPO_ROOT" python3 - <<'PY' "$TMP_WIRE_DIR" "$WIRE_OK" "$WIRE_ERR" > "$OUT_DIR/live_pair_check.json"
+PYTHONPATH="$REPO_ROOT" python3 - <<'PY' "$TMP_WIRE_DIR" "$WIRE_OK" "$WIRE_ERR" "$RECV_ERR_FILE" > "$OUT_DIR/live_pair_check.json"
 import hashlib, json, sys
 from pathlib import Path
 from tools.impossible_state_reader import analyze_jsonl_file, analyze_ledger_pair
@@ -201,6 +234,8 @@ from tools.impossible_state_reader import analyze_jsonl_file, analyze_ledger_pai
 wire_dir = Path(sys.argv[1])
 wire_ok = sys.argv[2] == "1"
 wire_err = sys.argv[3]
+recv_err_path = Path(sys.argv[4])
+recv_diag = recv_err_path.read_text(encoding="utf-8").strip() if recv_err_path.is_file() else ""
 
 expected_sha = (wire_dir / "b_branch.sha256").read_text(encoding="utf-8").strip()
 recv_path = wire_dir / "received_b.jsonl"
@@ -226,6 +261,7 @@ if a_records and b_records and wire_complete:
         "wire_complete": True,
         "expected_sha256": expected_sha,
         "received_sha256": recv_sha,
+        "listener_diag": recv_diag,
         "wire_telemetry": wire_meta,
         "pair_verdict": rep.get("pair_verdict"),
         "cross_branch_verdict": rep.get("cross_branch_verdict"),
@@ -237,6 +273,7 @@ else:
         "wire_complete": False,
         "expected_sha256": expected_sha,
         "received_sha256": recv_sha,
+        "listener_diag": recv_diag or "no_listener_diag",
         "wire_telemetry": wire_meta,
         "wire_error": wire_err or "payload_hash_mismatch_or_incomplete",
         "pair_verdict": "WIRE_INCOMPLETE",
@@ -249,7 +286,6 @@ PY
 rm -rf "$TMP_WIRE_DIR"
 TMP_WIRE_DIR=""
 
-# 1) بناء سجل الأدلة الموحد أولاً (قبل توليد manifest.sha256 النهائي)
 EVIDENCE_JSONL="${OUT_DIR}/real_evidence_events.jsonl"
 python3 - "$OUT_DIR" "$EVIDENCE_JSONL" "$SIG_FILE" "$SIG_TYPE" <<'PY'
 import hashlib, json, sys
@@ -301,7 +337,6 @@ with dest.open("w", encoding="utf-8") as f:
         f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 PY
 
-# 2) توليد manifest.sha256 النهائي من جميع الملفات (باستثناء manifest.sha256 وملف نتيجة الفحص الجانبي)
 (
   cd "$OUT_DIR"
   LC_ALL=C find . -maxdepth 1 -type f ! -name 'manifest.sha256' ! -name 'manifest_check.txt' -printf '%f\n' \
@@ -310,7 +345,6 @@ PY
   sha256sum -c manifest.sha256 > manifest_check.txt
 )
 
-# 3) تسجيل بصمة manifest النهائية في سجل مستقل خارج manifest لتجنب التناقض الذاتي
 BUNDLE_MANIFEST_SHA="$(sha256sum "$OUT_DIR/manifest.sha256" | awk '{print $1}')"
 cat "$OUT_DIR/live_pair_check.json"
 echo "EVIDENCE_DIR=$OUT_DIR"
