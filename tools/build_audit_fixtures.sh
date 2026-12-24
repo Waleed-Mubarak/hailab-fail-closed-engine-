@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$HOME/hailab-fail-closed-engine-"
+REPO_ROOT="${REPO_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || echo "$HOME/hailab-fail-closed-engine-")}"
+cd "$REPO_ROOT"
 SRC_RUN="$(ls -dt reports/live_netem_* | head -n 1)"
 ROOT="fixtures/third_party_audit"
 VALID="$ROOT/valid_bundle"
