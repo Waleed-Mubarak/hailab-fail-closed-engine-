@@ -5,6 +5,7 @@ Deterministic zeroization and autonomous fail-closed security engine for critica
 
 ```bash
 bash tools/build_audit_fixtures.sh
+```
 
 ---
 
