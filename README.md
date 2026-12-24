@@ -1,7 +1,6 @@
 # HAI Lab Fail-Closed Engine
 
 Deterministic zeroization and autonomous fail-closed security engine for critical infrastructure and resilient architectures.
-
 ## Quick Audit Check
 
 ```bash
