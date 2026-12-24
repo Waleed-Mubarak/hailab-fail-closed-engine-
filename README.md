@@ -2,6 +2,11 @@
 
 Deterministic zeroization and autonomous fail-closed security engine for critical infrastructure and resilient architectures.
 
+## Quick Audit Check
+
+```bash
+bash tools/build_audit_fixtures.sh
+
 ---
 
 ## Architectural & Scope A Specifications
