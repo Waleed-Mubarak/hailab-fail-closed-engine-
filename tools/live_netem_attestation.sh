@@ -15,6 +15,7 @@ NS_B="hai_ns_b_$$"
 VETH_A="veth_a_$$"
 VETH_B="veth_b_$$"
 LISTEN_PID=""
+TMP_WIRE_DIR=""
 
 cleanup() {
   local rc=$?
@@ -23,12 +24,14 @@ cleanup() {
     kill "$LISTEN_PID" 2>/dev/null || true
     wait "$LISTEN_PID" 2>/dev/null || true
   fi
-  sudo ip netns exec "$NS_A" tc qdisc del dev "$VETH_A" root 2>/dev/null || true
-  sudo ip netns exec "$NS_A" ip link set "$VETH_A" down 2>/dev/null || true
-  sudo ip netns exec "$NS_B" ip link set "$VETH_B" down 2>/dev/null || true
-  sudo ip netns del "$NS_A" 2>/dev/null || true
-  sudo ip netns del "$NS_B" 2>/dev/null || true
-  sudo ip link del "$VETH_A" 2>/dev/null || true
+  # تنظيف بدون تعليق إذا انتهت مهلة sudo
+  sudo -n ip netns exec "$NS_A" tc qdisc del dev "$VETH_A" root 2>/dev/null || true
+  sudo -n ip netns exec "$NS_A" ip link set "$VETH_A" down 2>/dev/null || true
+  sudo -n ip netns exec "$NS_B" ip link set "$VETH_B" down 2>/dev/null || true
+  sudo -n ip netns del "$NS_A" 2>/dev/null || true
+  sudo -n ip netns del "$NS_B" 2>/dev/null || true
+  sudo -n ip link del "$VETH_A" 2>/dev/null || true
+  [ -n "$TMP_WIRE_DIR" ] && rm -rf "$TMP_WIRE_DIR" 2>/dev/null || true
   exit "$rc"
 }
 trap cleanup EXIT INT TERM
@@ -51,24 +54,31 @@ MANIFEST_SHA="$(sha256sum "$MANIFEST" | awk '{print $1}')"
 } > "$OUT_DIR/attestation_claim.txt"
 
 echo "[2/4] External signature (GPG if secret key exists, else SSH ed25519)..."
+SIG_FILE=""
+SIG_TYPE="none"
 if gpg --list-secret-keys --keyid-format LONG 2>/dev/null | grep -q "sec"; then
-  gpg --batch --yes --armor --detach-sign --output "$OUT_DIR/attestation_claim.txt.asc" "$OUT_DIR/attestation_claim.txt"
-  gpg --verify "$OUT_DIR/attestation_claim.txt.asc" "$OUT_DIR/attestation_claim.txt" 2>&1 | tee "$OUT_DIR/sig_verify.txt"
+  SIG_FILE="$OUT_DIR/attestation_claim.txt.asc"
+  SIG_TYPE="gpg"
+  rm -f "$OUT_DIR/attestation_claim.txt.sig"
+  gpg --batch --yes --armor --detach-sign --output "$SIG_FILE" "$OUT_DIR/attestation_claim.txt"
+  gpg --verify "$SIG_FILE" "$OUT_DIR/attestation_claim.txt" 2>&1 | tee "$OUT_DIR/sig_verify.txt"
 else
+  SIG_FILE="$OUT_DIR/attestation_claim.txt.sig"
+  SIG_TYPE="ssh-ed25519"
+  rm -f "$OUT_DIR/attestation_claim.txt.asc" "$SIG_FILE"
   SSH_KEY="${HOME}/.ssh/hailab_attest_ed25519"
   if [ ! -f "$SSH_KEY" ]; then
     mkdir -p "${HOME}/.ssh"
     chmod 700 "${HOME}/.ssh"
     ssh-keygen -t ed25519 -N "" -C "hailab-live-attestation" -f "$SSH_KEY" >/dev/null
   fi
-  rm -f "$OUT_DIR/attestation_claim.txt.sig"
   ssh-keygen -Y sign -n hailab-blackout-gate -f "$SSH_KEY" "$OUT_DIR/attestation_claim.txt"
   printf "hailab-live-attestation %s\n" "$(cat "${SSH_KEY}.pub")" > "$OUT_DIR/allowed_signers"
   ssh-keygen -Y verify \
     -f "$OUT_DIR/allowed_signers" \
     -I hailab-live-attestation \
     -n hailab-blackout-gate \
-    -s "$OUT_DIR/attestation_claim.txt.sig" \
+    -s "$SIG_FILE" \
     < "$OUT_DIR/attestation_claim.txt" 2>&1 | tee "$OUT_DIR/sig_verify.txt"
 fi
 
@@ -87,13 +97,11 @@ sudo ip netns exec "$NS_B" ip link set lo up
 sudo ip netns exec "$NS_A" ip link set "$VETH_A" up
 sudo ip netns exec "$NS_B" ip link set "$VETH_B" up
 
-# تثبيت مدخلات ARP ثابتة قبل حقن فقدان الحزم لمنع فشل حل العناوين (No route to host)
 MAC_A="$(sudo ip netns exec "$NS_A" cat /sys/class/net/"$VETH_A"/address)"
 MAC_B="$(sudo ip netns exec "$NS_B" cat /sys/class/net/"$VETH_B"/address)"
 sudo ip netns exec "$NS_A" ip neigh replace 10.200.1.2 lladdr "$MAC_B" nud permanent dev "$VETH_A"
 sudo ip netns exec "$NS_B" ip neigh replace 10.200.1.1 lladdr "$MAC_A" nud permanent dev "$VETH_B"
 
-# حقن فقدان حزم وتأخير وإعادة ترتيب حقيقية
 sudo ip netns exec "$NS_A" tc qdisc add dev "$VETH_A" root netem loss 95% delay 450ms reorder 25%
 sudo ip netns exec "$NS_A" ping -c 4 -W 1 10.200.1.2 > "$OUT_DIR/ping_degraded.txt" 2>&1 || true
 sudo ip netns exec "$NS_A" tc -s qdisc show dev "$VETH_A" > "$OUT_DIR/tc_stats_degraded.txt"
@@ -102,7 +110,7 @@ sudo ip netns exec "$NS_B" ip -s link show dev "$VETH_B" > "$OUT_DIR/peer_rx_sta
 echo "[4/4] Transporting forked ledger over netem link & cross-checking ISR..."
 TMP_WIRE_DIR="$(mktemp -d "${OUT_DIR}/wire_XXXXXX")"
 PYTHONPATH="$REPO_ROOT" python3 - <<'PY' "$TMP_WIRE_DIR"
-import json, sys
+import hashlib, json, sys
 from pathlib import Path
 from tools.blackout_gate import _build_real_seal_ledger, _compute_seal_hash
 
@@ -120,10 +128,10 @@ b_fork[0]["result"] = {"node": "RELAY-B", "link_state": "DEGRADED_FORK_OVERRIDE"
 b_fork[0]["seal_hash"] = _compute_seal_hash(
     b_fork[0], prev_seal_hash=a[0]["seal_hash"], seal_seq=1
 )
-(out / "b_branch.jsonl").write_text(
-    "\n".join(json.dumps(r, sort_keys=True, separators=(",", ":")) for r in (a[:1] + b_fork)) + "\n",
-    encoding="utf-8",
-)
+branch_path = out / "b_branch.jsonl"
+payload = ("\n".join(json.dumps(r, sort_keys=True, separators=(",", ":")) for r in (a[:1] + b_fork)) + "\n").encode("utf-8")
+branch_path.write_bytes(payload)
+(out / "b_branch.sha256").write_text(hashlib.sha256(payload).hexdigest() + "\n", encoding="utf-8")
 PY
 
 PORT=18443
@@ -181,22 +189,27 @@ fi
 wait "$LISTEN_PID" 2>/dev/null || true
 LISTEN_PID=""
 
-# قطع الرابط فعلياً ثم إعادته بعد محاولة النقل
 sudo ip netns exec "$NS_A" ip link set "$VETH_A" down
 sudo ip netns exec "$NS_A" ip -s link show dev "$VETH_A" > "$OUT_DIR/link_down_stats.txt"
 sudo ip netns exec "$NS_A" ip link set "$VETH_A" up
 
 PYTHONPATH="$REPO_ROOT" python3 - <<'PY' "$TMP_WIRE_DIR" "$WIRE_OK" "$WIRE_ERR" > "$OUT_DIR/live_pair_check.json"
-import json, sys
+import hashlib, json, sys
 from pathlib import Path
 from tools.impossible_state_reader import analyze_jsonl_file, analyze_ledger_pair
 
 wire_dir = Path(sys.argv[1])
 wire_ok = sys.argv[2] == "1"
 wire_err = sys.argv[3]
-a_records = analyze_jsonl_file(wire_dir / "a.jsonl").get("records", [])
+
+expected_sha = (wire_dir / "b_branch.sha256").read_text(encoding="utf-8").strip()
 recv_path = wire_dir / "received_b.jsonl"
-b_records = analyze_jsonl_file(recv_path).get("records", []) if recv_path.is_file() and recv_path.stat().st_size > 0 else []
+recv_bytes = recv_path.read_bytes() if recv_path.is_file() else b""
+recv_sha = hashlib.sha256(recv_bytes).hexdigest() if recv_bytes else None
+wire_complete = bool(wire_ok and recv_sha == expected_sha)
+
+a_records = analyze_jsonl_file(wire_dir / "a.jsonl").get("records", [])
+b_records = analyze_jsonl_file(recv_path).get("records", []) if wire_complete else []
 
 wire_meta = {}
 wire_file = wire_dir.parent / "wire_send.json"
@@ -206,10 +219,13 @@ if wire_file.is_file():
     except json.JSONDecodeError:
         wire_meta = {"raw": wire_file.read_text(encoding="utf-8").strip()}
 
-if a_records and b_records:
+if a_records and b_records and wire_complete:
     rep = analyze_ledger_pair(a_records, b_records)
     out = {
         "wire_delivered": wire_ok,
+        "wire_complete": True,
+        "expected_sha256": expected_sha,
+        "received_sha256": recv_sha,
         "wire_telemetry": wire_meta,
         "pair_verdict": rep.get("pair_verdict"),
         "cross_branch_verdict": rep.get("cross_branch_verdict"),
@@ -218,8 +234,11 @@ if a_records and b_records:
 else:
     out = {
         "wire_delivered": wire_ok,
+        "wire_complete": False,
+        "expected_sha256": expected_sha,
+        "received_sha256": recv_sha,
         "wire_telemetry": wire_meta,
-        "wire_error": wire_err,
+        "wire_error": wire_err or "payload_hash_mismatch_or_incomplete",
         "pair_verdict": "WIRE_INCOMPLETE",
         "cross_branch_verdict": "WIRE_INCOMPLETE",
         "anomalies_count": None,
@@ -228,55 +247,48 @@ print(json.dumps(out, indent=2))
 PY
 
 rm -rf "$TMP_WIRE_DIR"
+TMP_WIRE_DIR=""
 
-# توليد ملف الأدلة الموحد وتحديث manifest.sha256 ليشمله
+# 1) بناء سجل الأدلة الموحد أولاً (قبل توليد manifest.sha256 النهائي)
 EVIDENCE_JSONL="${OUT_DIR}/real_evidence_events.jsonl"
-python3 - "$OUT_DIR" "$EVIDENCE_JSONL" <<'PY'
+python3 - "$OUT_DIR" "$EVIDENCE_JSONL" "$SIG_FILE" "$SIG_TYPE" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
 dest = Path(sys.argv[2])
+sig_path = Path(sys.argv[3]) if sys.argv[3] else None
+sig_type = sys.argv[4]
 
-def sha256_file(p: Path):
-    return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+def sha256_file(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest() if (p and p.is_file()) else None
 
 pair_path = out_dir / "live_pair_check.json"
-pair = {}
-if pair_path.is_file() and pair_path.stat().st_size > 0:
-    try:
-        pair = json.loads(pair_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        pair = {"parse_error": "invalid_json"}
-
+pair = json.loads(pair_path.read_text(encoding="utf-8")) if pair_path.is_file() else {}
 claim_path = out_dir / "attestation_claim.txt"
-sig_path = out_dir / "attestation_claim.txt.sig"
-manifest_path = out_dir / "manifest.sha256"
 
 events = [
     {
         "seq": 1,
         "event": "attestation_claim",
-        "path": str(claim_path),
+        "path": claim_path.name,
         "sha256": sha256_file(claim_path),
-        "sig_present": sig_path.is_file(),
+        "sig_type": sig_type,
+        "sig_path": sig_path.name if (sig_path and sig_path.is_file()) else None,
         "sig_sha256": sha256_file(sig_path),
     },
     {
         "seq": 2,
-        "event": "manifest_check",
-        "path": str(manifest_path),
-        "sha256": sha256_file(manifest_path),
-    },
-    {
-        "seq": 3,
         "event": "wire_transport",
         "delivered": bool(pair.get("wire_delivered")),
+        "complete": bool(pair.get("wire_complete")),
+        "expected_sha256": pair.get("expected_sha256"),
+        "received_sha256": pair.get("received_sha256"),
         "attempts": (pair.get("wire_telemetry") or {}).get("attempts"),
         "error": pair.get("wire_error"),
     },
     {
-        "seq": 4,
+        "seq": 3,
         "event": "isr_cross_check",
         "pair_verdict": pair.get("pair_verdict"),
         "cross_branch_verdict": pair.get("cross_branch_verdict"),
@@ -287,16 +299,22 @@ events = [
 with dest.open("w", encoding="utf-8") as f:
     for ev in events:
         f.write(json.dumps(ev, ensure_ascii=False) + "\n")
-
-print(f"Wrote {len(events)} events -> {dest}")
 PY
 
+# 2) توليد manifest.sha256 النهائي من جميع الملفات (باستثناء manifest.sha256 وملف نتيجة الفحص الجانبي)
 (
   cd "$OUT_DIR"
-  find . -maxdepth 1 -type f ! -name 'manifest.sha256' -printf '%f\n' | sort | xargs -r sha256sum > manifest.sha256
+  LC_ALL=C find . -maxdepth 1 -type f ! -name 'manifest.sha256' ! -name 'manifest_check.txt' -printf '%f\n' \
+    | LC_ALL=C sort \
+    | xargs -r sha256sum > manifest.sha256
   sha256sum -c manifest.sha256 > manifest_check.txt
 )
 
+# 3) تسجيل بصمة manifest النهائية في سجل مستقل خارج manifest لتجنب التناقض الذاتي
+BUNDLE_MANIFEST_SHA="$(sha256sum "$OUT_DIR/manifest.sha256" | awk '{print $1}')"
 cat "$OUT_DIR/live_pair_check.json"
 echo "EVIDENCE_DIR=$OUT_DIR"
 echo "EVIDENCE_JSONL=$EVIDENCE_JSONL"
+echo "SIG_TYPE=$SIG_TYPE"
+echo "BUNDLE_MANIFEST_SHA256=$BUNDLE_MANIFEST_SHA"
+echo "MANIFEST_CHECK=$(cat "$OUT_DIR/manifest_check.txt" | tr '\n' '; ')"
