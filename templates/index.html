@@ -138,6 +138,126 @@
     @media (max-width: 680px) {
       .metrics-row, .diff-row { grid-template-columns: repeat(2, 1fr); }
     }
+
+    /* HAI LAB AI FORENSIC COPILOT (READ-ONLY FLOATING WIDGET) */
+    #ai-copilot-toggle {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      z-index: 9999;
+      background: #0b192c;
+      color: #38bdf8;
+      border: 1px solid #0284c7;
+      border-radius: 6px;
+      padding: 10px 14px;
+      font-family: monospace;
+      font-size: 12px;
+      font-weight: bold;
+      cursor: pointer;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+    }
+    #ai-copilot-toggle:hover { background: #102a4c; }
+
+    #ai-copilot-panel {
+      display: none;
+      position: fixed;
+      bottom: 64px;
+      right: 18px;
+      width: 360px;
+      max-width: calc(100vw - 36px);
+      height: 430px;
+      z-index: 9999;
+      background: #081220;
+      border: 1px solid #0284c7;
+      border-radius: 8px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.8);
+      font-family: monospace;
+      color: #e2e8f0;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    #ai-copilot-header {
+      background: #0f233c;
+      padding: 10px 12px;
+      border-bottom: 1px solid #1e3a5f;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+    }
+    .copilot-badge {
+      background: #064e3b;
+      color: #34d399;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 10px;
+    }
+    #ai-copilot-actions {
+      display: flex;
+      gap: 6px;
+      padding: 8px;
+      background: #0b192c;
+      border-bottom: 1px solid #1e3a5f;
+      flex-wrap: wrap;
+    }
+    .copilot-chip {
+      background: #132c4e;
+      color: #7dd3fc;
+      border: 1px solid #0369a1;
+      border-radius: 4px;
+      padding: 4px 8px;
+      font-size: 11px;
+      cursor: pointer;
+      font-family: monospace;
+    }
+    .copilot-chip:hover { background: #1d4ed8; color: #fff; }
+    #ai-copilot-messages {
+      flex: 1;
+      padding: 10px;
+      overflow-y: auto;
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .msg-ai {
+      background: #0f233c;
+      border-left: 3px solid #38bdf8;
+      padding: 8px;
+      margin-bottom: 8px;
+      border-radius: 4px;
+      white-space: pre-wrap;
+    }
+    .msg-user {
+      background: #1e293b;
+      border-right: 3px solid #94a3b8;
+      padding: 8px;
+      margin-bottom: 8px;
+      border-radius: 4px;
+      text-align: right;
+    }
+    #ai-copilot-input-row {
+      display: flex;
+      border-top: 1px solid #1e3a5f;
+      background: #0b192c;
+    }
+    #ai-copilot-input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      color: #f8fafc;
+      padding: 10px;
+      font-family: monospace;
+      font-size: 12px;
+      outline: none;
+    }
+    #ai-copilot-send {
+      background: #0284c7;
+      color: #fff;
+      border: none;
+      padding: 0 14px;
+      font-family: monospace;
+      font-weight: bold;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -316,6 +436,27 @@
         </div>
         <pre class="console" id="logs-box">Loading logs...</pre>
       </div>
+    </div>
+  </div>
+
+  <button id="ai-copilot-toggle" type="button" onclick="toggleCopilot()">[AI COPILOT // READ-ONLY]</button>
+
+  <div id="ai-copilot-panel">
+    <div id="ai-copilot-header">
+      <span><strong>HAI LAB</strong> // AUDIT COPILOT</span>
+      <span class="copilot-badge">NO-EXEC / SAFE</span>
+    </div>
+    <div id="ai-copilot-actions">
+      <button class="copilot-chip" type="button" onclick="runQuickDiag('passport')">Verify Passport</button>
+      <button class="copilot-chip" type="button" onclick="runQuickDiag('companion')">Diff Analysis</button>
+      <button class="copilot-chip" type="button" onclick="runQuickDiag('logs')">Audit Logs</button>
+    </div>
+    <div id="ai-copilot-messages">
+      <div class="msg-ai">Ready. Read-only telemetry observer attached to localhost:8501. Select a diagnostic chip or ask about Passport, Companion diff, or Audit logs.</div>
+    </div>
+    <div id="ai-copilot-input-row">
+      <input id="ai-copilot-input" type="text" placeholder="Ask about state, hashes, or bundle..." onkeydown="if(event.key==='Enter') sendCopilotQuery()">
+      <button id="ai-copilot-send" type="button" onclick="sendCopilotQuery()">ASK</button>
     </div>
   </div>
 
@@ -726,8 +867,11 @@
 
     async function runAction(url) {
       setControlsDisabled(true);
+      const method = (url === "/run/fuzz" || url === "/run/zeroize" || url === "/run/panic")
+        ? "POST"
+        : "GET";
       try {
-        const res = await fetch(url);
+        const res = await fetch(url, { method });
         const data = await res.json();
         document.getElementById("output-box").textContent = data.result || JSON.stringify(data, null, 2);
         await refreshAll();
@@ -770,6 +914,98 @@
     statusSource.onerror = () => {
       // المتصفح يعيد الاتصال تلقائياً بـ EventSource؛ نبقي التحديث الدوري عبر refreshAll
     };
+
+    function toggleCopilot() {
+      const p = document.getElementById("ai-copilot-panel");
+      p.style.display = (p.style.display === "flex") ? "none" : "flex";
+    }
+
+    function appendCopilotMsg(text, sender) {
+      const box = document.getElementById("ai-copilot-messages");
+      const div = document.createElement("div");
+      div.className = sender === "user" ? "msg-user" : "msg-ai";
+      div.textContent = text;
+      box.appendChild(div);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function safeFetchJson(url) {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        return await res.json();
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function runQuickDiag(mode) {
+      if (mode === "passport") {
+        appendCopilotMsg("Verify Passport", "user");
+        const data = await safeFetchJson("/forensic/passport");
+        if (!data || data.available === false) {
+          appendCopilotMsg("Could not read /forensic/passport endpoint.", "ai");
+          return;
+        }
+        const c = data.checks || {};
+        const summary = [
+          `Schema: ${data.schema_version || "unknown"}`,
+          `SHA-256: ${(data.passport_sha256 || "").slice(0, 16)}...`,
+          `Baseline Valid: ${c.frozen_baseline_valid}`,
+          `Refusal Chain: ${c.refusal_chain_valid}`,
+          `Seal Digest: ${c.seal_digest_valid}`,
+          `Witness MAC: ${c.witness_mac_valid}`,
+          `Errors: ${(data.errors || []).length}`
+        ].join("\n");
+        appendCopilotMsg(summary, "ai");
+      } else if (mode === "companion") {
+        appendCopilotMsg("Diff Analysis", "user");
+        const data = await safeFetchJson("/forensic/companion");
+        if (!data || !data.diff_from_previous) {
+          appendCopilotMsg("Could not read /forensic/companion diff.", "ai");
+          return;
+        }
+        const d = data.diff_from_previous;
+        const delta = d.audit_log_line_delta ?? 0;
+        const deltaLabel = delta > 0 ? `+${delta}` : String(delta);
+        const summary = [
+          `State Changed: ${d.changed}`,
+          `Audit Line Delta: ${deltaLabel}`,
+          `Blackbox SHA-256 Changed: ${d.blackbox_sha256_changed}`,
+          `Critical Diffs: ${(d.critical_diffs || []).join("; ") || "None"}`
+        ].join("\n");
+        appendCopilotMsg(summary, "ai");
+      } else if (mode === "logs") {
+        appendCopilotMsg("Audit Logs", "user");
+        const data = await safeFetchJson("/audit/logs");
+        const lines = (data && Array.isArray(data.logs)) ? data.logs.slice(-4) : [];
+        if (!lines.length) {
+          appendCopilotMsg("No audit log entries available.", "ai");
+          return;
+        }
+        appendCopilotMsg("Latest Audit Entries:\n" + lines.join("\n"), "ai");
+      }
+    }
+
+    async function sendCopilotQuery() {
+      const input = document.getElementById("ai-copilot-input");
+      const q = input.value.trim();
+      if (!q) return;
+      input.value = "";
+      appendCopilotMsg(q, "user");
+
+      const lower = q.toLowerCase();
+      if (lower.includes("passport") || lower.includes("seal")) return runQuickDiag("passport");
+      if (lower.includes("diff") || lower.includes("change") || lower.includes("blackbox")) return runQuickDiag("companion");
+      if (lower.includes("log") || lower.includes("hash") || lower.includes("audit")) return runQuickDiag("logs");
+
+      const reply = await safeFetchJson("/api/copilot?q=" + encodeURIComponent(q));
+      if (reply && reply.answer) {
+        appendCopilotMsg(reply.answer, "ai");
+      } else {
+        appendCopilotMsg("Offline deterministic mode active. Try: \"passport\", \"diff\", or \"logs\" to inspect live engine telemetry.", "ai");
+      }
+    }
 
     refreshAll();
     loadBundlesList();
