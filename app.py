@@ -352,15 +352,35 @@ def _get_policy_status_snapshot() -> dict:
 def _get_runtime_snapshot() -> dict:
     with state_lock:
         seal_info = dict(black_box.last_seal_info) if black_box.last_seal_info else None
-        return {
-            "mlock_status": kernel_status["mlock_status"],
-            "mlocked": vault.mlocked,
-            "is_purged": vault.is_purged,
-            "is_isolated": panic_handler.is_isolated,
-            "blackbox_sealed": bool(seal_info),
-            "blackbox_sealed_at": seal_info.get("timestamp") if seal_info else None,
-            "gate_state": "LOCKED_DOWN" if panic_handler.is_isolated else "ACTIVE_GUARDED",
-        }
+        buf_addr = vault.buf_addr
+        buf_len = vault.buf_len
+        mlocked = vault.mlocked
+        is_purged = vault.is_purged
+        is_isolated = panic_handler.is_isolated
+        mlock_status = kernel_status["mlock_status"]
+        prctl_dumpable = kernel_status["prctl_dumpable"]
+
+    return {
+        "pid": os.getpid(),
+        "buffer_address": hex(buf_addr),
+        "buffer_len": buf_len,
+        "mlock_status": mlock_status,
+        "prctl_dumpable": prctl_dumpable,
+        "mlocked": mlocked,
+        "is_purged": is_purged,
+        "is_isolated": is_isolated,
+        "blackbox_sealed": bool(seal_info),
+        "blackbox_sealed_at": seal_info.get("timestamp") if seal_info else None,
+        "blackbox_info": seal_info,
+        "gate_state": "LOCKED_DOWN" if is_isolated else "ACTIVE_GUARDED",
+    }
+
+
+def _get_local_base_url() -> str:
+    host = os.environ.get("HAILAB_BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    connect_host = "127.0.0.1" if host == "0.0.0.0" else host
+    port = int(os.environ.get("HAILAB_BIND_PORT", "8501"))
+    return f"http://{connect_host}:{port}"
 
 
 def _load_optional_witness_key_from_env() -> bytes | None:
@@ -402,25 +422,21 @@ def get_status():
 @app.route("/forensic/summary", methods=["GET"])
 def forensic_summary():
     snap = _get_runtime_snapshot()
-    with state_lock:
-        buf_addr_hex = hex(vault.buf_addr)
-        prctl_stat = kernel_status["prctl_dumpable"]
-        seal_info = dict(black_box.last_seal_info) if black_box.last_seal_info else None
 
     return jsonify({
-        "mode": "LAB / DEMO (Flask Server :8501)",
-        "pid": os.getpid(),
+        "mode": "LAB / DEMO (Flask Server)",
+        "pid": snap["pid"],
         "gate_state": snap["gate_state"],
-        "buffer_address": buf_addr_hex,
+        "buffer_address": snap["buffer_address"],
         "mlocked": snap["mlocked"],
         "is_purged": snap["is_purged"],
         "is_isolated": snap["is_isolated"],
         "blackbox_sealed": snap["blackbox_sealed"],
-        "prctl_dumpable": prctl_stat,
+        "prctl_dumpable": snap["prctl_dumpable"],
         "mlock_status": snap["mlock_status"],
         "policy": _get_policy_status_snapshot(),
         "chain": verify_audit_chain_status(),
-        "blackbox": seal_info,
+        "blackbox": snap["blackbox_info"],
     })
 
 
@@ -486,12 +502,12 @@ def stream_code_pulse():
     def generate_pulses():
         while True:
             integrity = vault.verify_integrity()
-            with state_lock:
-                isolated = panic_handler.is_isolated
-                buf_addr_hex = hex(vault.buf_addr)
-                buf_len = vault.buf_len
-                mlock_stat = kernel_status["mlock_status"]
-                prctl_stat = kernel_status["prctl_dumpable"]
+            snap = _get_runtime_snapshot()
+            isolated = snap["is_isolated"]
+            buf_addr_hex = snap["buffer_address"]
+            buf_len = snap["buffer_len"]
+            mlock_stat = snap["mlock_status"]
+            prctl_stat = snap["prctl_dumpable"]
 
             if isolated:
                 snippet = f"FAIL_CLOSED_ENFORCED & BLACK_BOX SEALED @ {buf_addr_hex}"
@@ -510,7 +526,7 @@ def stream_code_pulse():
                 "live_code_snippet": snippet,
                 "state": state,
                 "memory_hex": vault.get_hex_dump(),
-                "pid": os.getpid(),
+                "pid": snap["pid"],
             }
             yield f"data: {json.dumps(code_data)}\n\n"
             time.sleep(1.2)
@@ -522,25 +538,30 @@ def stream_code_pulse():
 def run_pytest():
     start_t = time.time()
     integrity_ok = vault.verify_integrity()
-    with state_lock:
-        buf_addr_hex = hex(vault.buf_addr)
-        prctl_stat = kernel_status["prctl_dumpable"]
-        mlock_stat = kernel_status["mlock_status"]
+    snap = _get_runtime_snapshot()
 
     report_lines = [
         "============================= REAL KERNEL & FORENSIC AUDIT ==========================",
-        f"Platform: {sys.platform} | PID: {os.getpid()} | Buffer Addr: {buf_addr_hex}",
-        f"[1] libc.prctl(PR_SET_DUMPABLE, 0) ..... {prctl_stat}",
-        f"[2] libc.mlock(RAM Pinning) ............ {mlock_stat}",
+        f"Platform: {sys.platform} | PID: {snap['pid']} | Buffer Addr: {snap['buffer_address']}",
+        f"[1] libc.prctl(PR_SET_DUMPABLE, 0) ..... {snap['prctl_dumpable']}",
+        f"[2] libc.mlock(RAM Pinning) ............ {snap['mlock_status']}",
         f"[3] AES-256-GCM Tag Verification ....... {'PASSED (Authentic)' if integrity_ok else 'PURGED/INVALID'}",
         "[4] Forensic Black-Box Recorder ........ ARMED (Encrypted AES-GCM output ready)",
     ]
 
     q = multiprocessing.Queue()
     p = multiprocessing.Process(target=_isolated_worker_task, args=(q, False))
-    p.start()
-    p.join(timeout=3)
-    worker_res = q.get() if not q.empty() else {"status": "TIMEOUT"}
+    try:
+        p.start()
+        p.join(timeout=3)
+        worker_res = q.get() if not q.empty() else {"status": "TIMEOUT"}
+    finally:
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=1)
+        q.close()
+        q.join_thread()
+
     report_lines.append(
         f"[5] Isolated Subprocess Sandbox ........ {worker_res.get('status')} (Worker PID: {worker_res.get('worker_pid')})"
     )
@@ -556,7 +577,7 @@ def run_pytest():
     return jsonify({"status": "SUCCESS", "result": "\n".join(report_lines)})
 
 
-@app.route("/run/fuzz", methods=["GET"])
+@app.route("/run/fuzz", methods=["POST"])
 def run_fuzz():
     try:
         with state_lock:
@@ -568,38 +589,36 @@ def run_fuzz():
     except Exception as exc:
         audit_logger.log_event(
             "FUZZING_TEST",
-            f"Tamper successfully caught by AES-GCM: {type(exc).__name__}",
+            f"Isolated buffer tamper check caught by AES-GCM: {type(exc).__name__}",
             severity="WARNING",
         )
         output = (
             "============================= REAL CRYPTO TAMPER FUZZING =============================\n"
-            "[*] Injected 1-bit flip into ciphertext buffer.\n"
+            "[*] Injected 1-bit flip into a copied ciphertext buffer (live vault untouched).\n"
             f"[*] AES-256-GCM threw expected exception: {type(exc).__name__} (InvalidTag)\n"
             "============================== INTEGRITY GUARD VERIFIED ==============================="
         )
         return jsonify({"status": "SUCCESS", "result": output})
 
 
-@app.route("/run/zeroize", methods=["GET"])
+@app.route("/run/zeroize", methods=["POST"])
 def run_zeroize():
     vault.zeroize()
-    with state_lock:
-        buf_addr_hex = hex(vault.buf_addr)
+    snap = _get_runtime_snapshot()
     return jsonify({
         "status": "SUCCESS",
-        "result": f"REAL Hardware Zeroization Executed @ {buf_addr_hex}. State: {vault.get_hex_dump()}",
+        "result": f"REAL Hardware Zeroization Executed @ {snap['buffer_address']}. State: {vault.get_hex_dump()}",
     })
 
 
-@app.route("/run/panic", methods=["GET"])
+@app.route("/run/panic", methods=["POST"])
 def run_panic():
     panic_handler.trigger_panic()
-    with state_lock:
-        buf_addr_hex = hex(vault.buf_addr)
+    snap = _get_runtime_snapshot()
     output = (
         "============================= REAL FAIL-CLOSED & BLACK-BOX ===========================\n"
         f"[*] Sealed encrypted forensic black-box to '{black_box.output_path}'.\n"
-        f"[*] Scrubbed physical RAM address {buf_addr_hex} via ctypes.memset().\n"
+        f"[*] Scrubbed physical RAM address {snap['buffer_address']} via ctypes.memset().\n"
         "[*] Destroyed 256-bit AES-GCM key material & released mlock pages.\n"
         "============================== ZERO BLAST RADIUS ====================================="
     )
@@ -610,6 +629,17 @@ def run_panic():
 def api_demo_reset():
     global vault, panic_handler, supervisor_last_pids
     try:
+        with state_lock:
+            sup = worker_supervisor
+        if sup is not None:
+            w_alive = bool(sup.worker_proc and sup.worker_proc.is_alive())
+            wd_alive = bool(sup.watchdog_proc and sup.watchdog_proc.is_alive())
+            if w_alive or wd_alive:
+                return jsonify({
+                    "ok": False,
+                    "error": "Supervisor processes are still running; terminate them before reset",
+                }), 409
+
         new_vault = RealHardwareMemoryVault()
         with state_lock:
             vault = new_vault
@@ -698,8 +728,7 @@ def supervisor_terminate():
             black_box.seal_and_record()
 
         sup = _get_or_create_supervisor()
-        with state_lock:
-            result = sup.fail_closed_terminate(grace_timeout=grace_timeout)
+        result = sup.fail_closed_terminate(grace_timeout=grace_timeout)
 
         zeroize_confirmed = bool(result.get("zeroize_confirmed"))
         any_sigkilled = bool(result.get("worker_sigkilled") or result.get("watchdog_sigkilled"))
@@ -770,7 +799,7 @@ def forensic_companion_report():
 def api_companion_refresh():
     try:
         report = build_engine_report(
-            base_url="http://127.0.0.1:8501",
+            base_url=_get_local_base_url(),
             previous_report_path=COMPANION_REPORT_PATH,
         )
         saved_path = save_report(report, COMPANION_REPORT_PATH)
@@ -910,5 +939,58 @@ def api_verify_bundle(filename):
     return jsonify(result), 200 if result.get("valid") else 400
 
 
+@app.route("/api/copilot", methods=["GET"])
+def api_copilot():
+    q = (request.args.get("q") or "").strip().lower()
+    snap = _get_runtime_snapshot()
+    chain = verify_audit_chain_status()
+    policy = _get_policy_status_snapshot()
+
+    passport_info = {"available": PASSPORT_REPORT_PATH.exists()}
+    if PASSPORT_REPORT_PATH.exists():
+        try:
+            doc = json.loads(PASSPORT_REPORT_PATH.read_text(encoding="utf-8"))
+            check = verify_forensic_passport(
+                doc,
+                witness_key=_load_optional_witness_key_from_env(),
+                live_repo_root=Path(current_dir),
+            )
+            passport_info.update({
+                "valid": check.valid,
+                "sha256": (check.passport_sha256 or "")[:16],
+                "errors": len(check.errors or []),
+            })
+        except Exception as exc:
+            passport_info["error"] = str(exc)
+
+    companion_diff = None
+    if COMPANION_REPORT_PATH.exists():
+        try:
+            cdata = json.loads(COMPANION_REPORT_PATH.read_text(encoding="utf-8"))
+            companion_diff = cdata.get("diff_from_previous")
+        except Exception:
+            companion_diff = None
+
+    lines = [
+        f"Gate: {snap['gate_state']} | Purged: {snap['is_purged']} | mlock: {snap['mlock_status']}",
+        f"Audit Chain: {chain['status']} ({chain['entries']} entries)",
+        f"Policy: present={policy['policy_present']}, sig={policy['signature_artifact_present']}",
+    ]
+    if passport_info.get("available"):
+        lines.append(
+            f"Passport: valid={passport_info.get('valid')} sha={passport_info.get('sha256')} errs={passport_info.get('errors')}"
+        )
+    if isinstance(companion_diff, dict):
+        lines.append(
+            f"Companion Diff: changed={companion_diff.get('changed')} delta={companion_diff.get('audit_log_line_delta')}"
+        )
+    if q:
+        lines.append(f"Query: {q} (read-only deterministic mode)")
+
+    return jsonify({"ok": True, "mode": "deterministic-local", "answer": "\n".join(lines)}), 200
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8501, debug=False, threaded=True)
+    bind_host = os.environ.get("HAILAB_BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    bind_port = int(os.environ.get("HAILAB_BIND_PORT", "8501"))
+    app.run(host=bind_host, port=bind_port, debug=False, threaded=True)
