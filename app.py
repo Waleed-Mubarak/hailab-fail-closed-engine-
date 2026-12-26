@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import ctypes
 import ctypes.util
+from functools import wraps
 import hashlib
 import json
 import multiprocessing
@@ -39,8 +40,11 @@ app = Flask(__name__)
 # ثوابت نواة لينكس
 PR_SET_DUMPABLE = 4
 
-# نمط التحقق من بصمة SHA-256 في سجل التدقيق
-HASH_LINE_RE = re.compile(r"^(?P<body>.+?)\s*\|\s*HASH:(?P<digest>[0-9a-fA-F]{16})$")
+# نمط التحقق من بصمة SHA-256 في سجل التدقيق (يدعم السلسلة المترابطة PREV الاختيارية)
+HASH_LINE_RE = re.compile(
+    r"^(?P<body>.+?)(?:\s*\|\s*PREV:(?P<prev>[0-9a-fA-F]{16}|GENESIS))?\s*\|\s*HASH:(?P<digest>[0-9a-fA-F]{16})$"
+)
+GENESIS_HASH = "0000000000000000"
 
 # تحميل مكتبة النظام القياسية في لينكس (libc)
 libc_path = ctypes.util.find_library("c")
@@ -50,53 +54,155 @@ libc = ctypes.CDLL(libc_path, use_errno=True) if libc_path else None
 state_lock = threading.Lock()
 
 
+def _authorized_lab_request() -> bool:
+    """تحقق اختياري لرمز الوصول الإداري عند ضبط HAILAB_ADMIN_TOKEN"""
+    expected = os.environ.get("HAILAB_ADMIN_TOKEN", "").strip()
+    if not expected:
+        return True
+    provided = request.headers.get("X-Hailab-Token", "").strip()
+    return secrets.compare_digest(provided, expected)
+
+
+def require_lab_auth(fn):
+    """ديكور موحد لحماية مسارات التحكم والتعديل والختم"""
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not _authorized_lab_request():
+            return jsonify({"ok": False, "error": "Unauthorized"}), 401
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+class LockedKeyBuffer:
+    """مخزن مفتاح AES-256 داخل ctypes مع قفل mlock وتصفير ctypes.memset"""
+
+    def __init__(self, key_bytes: bytes):
+        if len(key_bytes) != 32:
+            raise ValueError("AES-256 key must be exactly 32 bytes")
+        self.length = 32
+        self._buf = ctypes.create_string_buffer(key_bytes, self.length)
+        self._addr = ctypes.addressof(self._buf)
+        self.mlocked = False
+        self.zeroized = False
+
+        if libc and sys.platform.startswith("linux"):
+            res = libc.mlock(ctypes.c_void_p(self._addr), ctypes.c_size_t(self.length))
+            self.mlocked = res == 0
+
+    def to_bytes(self) -> bytes:
+        if self.zeroized:
+            raise RuntimeError("Key buffer has already been zeroized")
+        return bytes(self._buf.raw)
+
+    def zeroize_and_unlock(self) -> Optional[int]:
+        unlock_err = None
+        if not self.zeroized:
+            ctypes.memset(self._addr, 0, self.length)
+            self.zeroized = True
+        if self.mlocked and libc and sys.platform.startswith("linux"):
+            res = libc.munlock(ctypes.c_void_p(self._addr), ctypes.c_size_t(self.length))
+            if res != 0:
+                unlock_err = ctypes.get_errno()
+            self.mlocked = False
+        return unlock_err
+
+
 class SecureAuditLogger:
-    """سجل تدقيق موثق ببصمة SHA-256 لتتبع سلامة الأحداث"""
+    """سجل تدقيق موثق ببصمة SHA-256 وسلسلة PREV مترابطة"""
 
     def __init__(self, log_filename="hailab_secure_audit.log"):
         self.log_path = os.path.join(current_dir, log_filename)
+        self._io_lock = threading.Lock()
+        self._cached_last_hash: Optional[str] = None
+
+    def _get_last_hash_unlocked(self) -> str:
+        if not os.path.exists(self.log_path):
+            return GENESIS_HASH
+        with open(self.log_path, "r", encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+        if not lines:
+            return GENESIS_HASH
+        last = lines[-1]
+        match = HASH_LINE_RE.match(last)
+        if match:
+            return match.group("digest").lower()
+        if " | HASH:" in last:
+            return last.rsplit(" | HASH:", 1)[1].strip().lower()
+        return GENESIS_HASH
 
     def log_event(self, event_type: str, details: str, severity: str = "INFO"):
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        raw_entry = f"[{timestamp}] [{severity}] [{event_type}] {details}"
-        digest = hashlib.sha256(raw_entry.encode("utf-8")).hexdigest()[:16]
-        signed_entry = f"{raw_entry} | HASH:{digest}\n"
+        with self._io_lock:
+            if not os.path.exists(self.log_path):
+                self._cached_last_hash = None
+            prev_hash = (
+                self._cached_last_hash
+                if self._cached_last_hash is not None
+                else self._get_last_hash_unlocked()
+            )
+            body = f"[{timestamp}] [{severity}] [{event_type}] {details}"
+            payload = f"{body} | PREV:{prev_hash}"
+            digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+            signed_entry = f"{payload} | HASH:{digest}\n"
 
-        try:
-            with open(self.log_path, "a", encoding="utf-8") as f:
-                f.write(signed_entry)
-        except OSError as exc:
-            print(f"[-] Failed to write audit log: {exc}")
+            try:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(signed_entry)
+                    f.flush()
+                self._cached_last_hash = digest.lower()
+            except OSError as exc:
+                print(f"[-] Failed to write audit log: {exc}")
 
     def read_lines(self) -> list[str]:
         if not os.path.exists(self.log_path):
             return []
-        with open(self.log_path, "r", encoding="utf-8") as f:
-            return [line.rstrip("\n") for line in f.readlines()]
+        with self._io_lock:
+            with open(self.log_path, "r", encoding="utf-8") as f:
+                return [line.rstrip("\n") for line in f.readlines()]
 
     def read_raw(self) -> str:
         if not os.path.exists(self.log_path):
             return ""
-        with open(self.log_path, "r", encoding="utf-8") as f:
-            return f.read()
+        with self._io_lock:
+            with open(self.log_path, "r", encoding="utf-8") as f:
+                return f.read()
 
 
 audit_logger = SecureAuditLogger()
 
 
 def verify_audit_chain_status() -> dict:
-    """التحقق الحي من سلامة بصمات SHA-256 في سجل التدقيق"""
-    lines = audit_logger.read_lines()
+    """التحقق الحي من سلامة بصمات SHA-256 وسلسلة PREV في سجل التدقيق"""
+    lines = [ln for ln in audit_logger.read_lines() if ln.strip()]
     if not lines:
         return {"status": "EMPTY", "entries": 0, "broken_at": None}
 
+    expected_prev = GENESIS_HASH
     for idx, line in enumerate(lines, start=1):
         match = HASH_LINE_RE.match(line.strip())
         if not match:
             return {"status": "BROKEN", "entries": len(lines), "broken_at": idx}
-        expected = hashlib.sha256(match.group("body").encode("utf-8")).hexdigest()[:16].lower()
-        if match.group("digest").lower() != expected:
+
+        body = match.group("body")
+        prev_tag = match.group("prev")
+        digest = match.group("digest").lower()
+
+        if prev_tag is not None:
+            normalized_prev = GENESIS_HASH if prev_tag.lower() == "genesis" else prev_tag.lower()
+            if normalized_prev != expected_prev:
+                return {"status": "BROKEN", "entries": len(lines), "broken_at": idx}
+            payload = f"{body} | PREV:{prev_tag}"
+            expected_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16].lower()
+        else:
+            # توافق عكسي مع الأسطر القديمة غير المربوطة بـ PREV
+            expected_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16].lower()
+
+        if digest != expected_digest:
             return {"status": "BROKEN", "entries": len(lines), "broken_at": idx}
+
+        expected_prev = digest
 
     return {"status": "VERIFIED", "entries": len(lines), "broken_at": None}
 
@@ -122,11 +228,15 @@ kernel_status = apply_real_kernel_hardening()
 
 
 class RealHardwareMemoryVault:
-    """مخزن ذاكرة محمي بـ mlock وتشفير AES-256-GCM"""
+    """مخزن ذاكرة ومفتاح AES-256 محميان بـ mlock وتشفير AES-256-GCM"""
 
     def __init__(self):
-        self._aes_key = AESGCM.generate_key(bit_length=256)
-        self._aesgcm = AESGCM(self._aes_key)
+        raw_key = AESGCM.generate_key(bit_length=256)
+        self._key_vault = LockedKeyBuffer(raw_key)
+        # محاولة تقليل بقاء النسخة المؤقتة في الذاكرة قدر الإمكان
+        del raw_key
+
+        self._aesgcm = AESGCM(self._key_vault.to_bytes())
         self._nonce = secrets.token_bytes(12)
 
         secret_payload = b"HAI_LAB_CRITICAL_ROOT_KEY_2026!!"
@@ -142,11 +252,14 @@ class RealHardwareMemoryVault:
             res = libc.mlock(ctypes.c_void_p(self.buf_addr), ctypes.c_size_t(self.buf_len))
             if res == 0:
                 self.mlocked = True
+                key_state = "LOCKED" if self._key_vault.mlocked else "UNLOCKED"
                 with state_lock:
-                    kernel_status["mlock_status"] = f"LOCKED @ {hex(self.buf_addr)}"
+                    kernel_status["mlock_status"] = (
+                        f"LOCKED @ {hex(self.buf_addr)} (KEY:{key_state})"
+                    )
                 audit_logger.log_event(
                     "RAM_PINNING",
-                    f"Memory successfully locked via mlock at {hex(self.buf_addr)}",
+                    f"Memory & AES key vault locked via mlock at {hex(self.buf_addr)} (key_mlocked={self._key_vault.mlocked})",
                     severity="SUCCESS",
                 )
             else:
@@ -162,7 +275,7 @@ class RealHardwareMemoryVault:
     def verify_integrity(self) -> bool:
         tampered = False
         with state_lock:
-            if self.is_purged or not self._aesgcm:
+            if self.is_purged or not self._aesgcm or self._key_vault.zeroized:
                 return False
             try:
                 self._aesgcm.decrypt(self._nonce, bytes(self.buffer), None)
@@ -188,13 +301,14 @@ class RealHardwareMemoryVault:
             return f"{hex_str} [{tag} @ {hex(self.buf_addr)}]"
 
     def zeroize(self):
-        """تصفير الذاكرة وتدمير المفتاح وفك قفل الصفحات مع فحص النتيجة"""
+        """تصفير الذاكرة وتدمير المفتاح المقفل وفك قفل الصفحات مع فحص النتيجة"""
         unlock_err = None
+        key_unlock_err = None
         did_zeroize = False
         with state_lock:
             if not self.is_purged:
                 ctypes.memset(self.buffer, 0, self.buf_len)
-                self._aes_key = b"\x00" * 32
+                key_unlock_err = self._key_vault.zeroize_and_unlock()
                 self._aesgcm = None
 
                 if self.mlocked and libc and sys.platform.startswith("linux"):
@@ -216,16 +330,16 @@ class RealHardwareMemoryVault:
                 self.is_purged = True
                 did_zeroize = True
 
-        if unlock_err is not None:
+        if unlock_err is not None or key_unlock_err is not None:
             audit_logger.log_event(
                 "RAM_UNPIN_WARN",
-                f"munlock failed with errno={unlock_err} at {hex(self.buf_addr)}",
+                f"munlock warn buf_err={unlock_err}, key_err={key_unlock_err} at {hex(self.buf_addr)}",
                 severity="WARNING",
             )
         if did_zeroize:
             audit_logger.log_event(
                 "MEMORY_ZEROIZED",
-                f"RAM buffer at {hex(self.buf_addr)} forcefully scrubbed and unlocked.",
+                f"RAM buffer & locked AES-256 key at {hex(self.buf_addr)} scrubbed and unlocked.",
                 severity="CRITICAL",
             )
 
@@ -251,12 +365,15 @@ class ForensicBlackBox:
                     "audit_logs": audit_logger.read_raw(),
                 }
             payload = json.dumps(snapshot).encode("utf-8")
-            box_key = AESGCM.generate_key(bit_length=256)
+            box_key_buf = LockedKeyBuffer(AESGCM.generate_key(bit_length=256))
             box_nonce = secrets.token_bytes(12)
-            ciphertext = AESGCM(box_key).encrypt(box_nonce, payload, None)
+            try:
+                ciphertext = AESGCM(box_key_buf.to_bytes()).encrypt(box_nonce, payload, None)
+            finally:
+                box_key_buf.zeroize_and_unlock()
 
             with open(self.output_path, "wb") as f:
-                f.write(box_nonce + box_key + ciphertext)
+                f.write(box_nonce + ciphertext)
 
             with state_lock:
                 self.last_seal_info = {
@@ -268,7 +385,7 @@ class ForensicBlackBox:
 
             audit_logger.log_event(
                 "BLACKBOX_SEALED",
-                f"Forensic black-box written to {self.output_path}",
+                f"Forensic black-box written to {os.path.basename(self.output_path)}",
                 severity="CRITICAL",
             )
             return True
@@ -383,11 +500,14 @@ def _get_local_base_url() -> str:
     return f"http://{connect_host}:{port}"
 
 
-def _load_optional_witness_key_from_env() -> bytes | None:
+def _load_optional_witness_key_from_env() -> tuple[Optional[bytes], Optional[str]]:
     raw_hex = os.environ.get("WITNESS_KEY_HEX", "").strip()
     if not raw_hex:
-        return None
-    return bytes.fromhex(raw_hex)
+        return None, None
+    try:
+        return bytes.fromhex(raw_hex), None
+    except ValueError:
+        return None, "Invalid WITNESS_KEY_HEX format"
 
 
 @app.route("/")
@@ -578,6 +698,7 @@ def run_pytest():
 
 
 @app.route("/run/fuzz", methods=["POST"])
+@require_lab_auth
 def run_fuzz():
     try:
         with state_lock:
@@ -593,15 +714,16 @@ def run_fuzz():
             severity="WARNING",
         )
         output = (
-            "============================= REAL CRYPTO TAMPER FUZZING =============================\n"
-            "[*] Injected 1-bit flip into a copied ciphertext buffer (live vault untouched).\n"
-            f"[*] AES-256-GCM threw expected exception: {type(exc).__name__} (InvalidTag)\n"
-            "============================== INTEGRITY GUARD VERIFIED ==============================="
+            "============================= ISOLATED CIPHER FUZZ CHECK ===========================\n"
+            "[*] Flipped bit 0 on a copied ciphertext slice (live vault untouched).\n"
+            f"[*] Ephemeral AES-256-GCM decrypt rejected input: {type(exc).__name__} (expected with fresh key/nonce)\n"
+            "============================== LAB ISOLATION VERIFIED ==============================="
         )
         return jsonify({"status": "SUCCESS", "result": output})
 
 
 @app.route("/run/zeroize", methods=["POST"])
+@require_lab_auth
 def run_zeroize():
     vault.zeroize()
     snap = _get_runtime_snapshot()
@@ -612,25 +734,28 @@ def run_zeroize():
 
 
 @app.route("/run/panic", methods=["POST"])
+@require_lab_auth
 def run_panic():
     panic_handler.trigger_panic()
     snap = _get_runtime_snapshot()
     output = (
         "============================= REAL FAIL-CLOSED & BLACK-BOX ===========================\n"
-        f"[*] Sealed encrypted forensic black-box to '{black_box.output_path}'.\n"
+        f"[*] Sealed encrypted forensic black-box to '{os.path.basename(black_box.output_path)}'.\n"
         f"[*] Scrubbed physical RAM address {snap['buffer_address']} via ctypes.memset().\n"
-        "[*] Destroyed 256-bit AES-GCM key material & released mlock pages.\n"
+        "[*] Destroyed locked 256-bit AES-GCM key vault & released mlock pages.\n"
         "============================== ZERO BLAST RADIUS ====================================="
     )
     return jsonify({"status": "SUCCESS", "result": output})
 
 
 @app.route("/api/demo/reset", methods=["POST"])
+@require_lab_auth
 def api_demo_reset():
     global vault, panic_handler, supervisor_last_pids
     try:
         with state_lock:
             sup = worker_supervisor
+            old_vault = vault
         if sup is not None:
             w_alive = bool(sup.worker_proc and sup.worker_proc.is_alive())
             wd_alive = bool(sup.watchdog_proc and sup.watchdog_proc.is_alive())
@@ -647,6 +772,10 @@ def api_demo_reset():
             black_box.last_seal_info = None
             supervisor_last_pids = {"worker_pid": None, "watchdog_pid": None}
             buf_addr_hex = hex(vault.buf_addr)
+            mlock_stat = kernel_status["mlock_status"]
+
+        if old_vault is not None and not old_vault.is_purged:
+            old_vault.zeroize()
 
         audit_logger.log_event(
             "DEMO_STATE_RESET",
@@ -657,13 +786,14 @@ def api_demo_reset():
             "ok": True,
             "gate_state": "ACTIVE_GUARDED",
             "buffer_address": buf_addr_hex,
-            "mlock_status": kernel_status["mlock_status"],
+            "mlock_status": mlock_stat,
         }), 200
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @app.route("/supervisor/start", methods=["POST"])
+@require_lab_auth
 def supervisor_start():
     try:
         sup = _get_or_create_supervisor()
@@ -717,6 +847,7 @@ def supervisor_status():
 
 
 @app.route("/supervisor/terminate", methods=["POST"])
+@require_lab_auth
 def supervisor_terminate():
     payload = request.get_json(silent=True) or {}
     grace_timeout = float(payload.get("grace_timeout", 0.5))
@@ -796,6 +927,7 @@ def forensic_companion_report():
 
 
 @app.route("/api/companion/refresh", methods=["POST"])
+@require_lab_auth
 def api_companion_refresh():
     try:
         report = build_engine_report(
@@ -824,7 +956,9 @@ def get_forensic_passport():
 
     try:
         doc = json.loads(PASSPORT_REPORT_PATH.read_text(encoding="utf-8"))
-        witness_key = _load_optional_witness_key_from_env()
+        witness_key, key_err = _load_optional_witness_key_from_env()
+        if key_err:
+            return jsonify({"available": False, "reason": key_err}), 200
         check = verify_forensic_passport(
             doc,
             witness_key=witness_key,
@@ -844,6 +978,7 @@ def get_forensic_passport():
 
 
 @app.route("/api/passport/create", methods=["POST"])
+@require_lab_auth
 def api_create_forensic_passport():
     try:
         snap = _get_runtime_snapshot()
@@ -874,7 +1009,9 @@ def api_create_forensic_passport():
             },
         ]
 
-        witness_key = _load_optional_witness_key_from_env()
+        witness_key, key_err = _load_optional_witness_key_from_env()
+        if key_err:
+            return jsonify({"ok": False, "error": key_err}), 400
         doc = build_forensic_passport(
             repo_root=Path(current_dir),
             ephemeral_payload={
@@ -950,16 +1087,20 @@ def api_copilot():
     if PASSPORT_REPORT_PATH.exists():
         try:
             doc = json.loads(PASSPORT_REPORT_PATH.read_text(encoding="utf-8"))
-            check = verify_forensic_passport(
-                doc,
-                witness_key=_load_optional_witness_key_from_env(),
-                live_repo_root=Path(current_dir),
-            )
-            passport_info.update({
-                "valid": check.valid,
-                "sha256": (check.passport_sha256 or "")[:16],
-                "errors": len(check.errors or []),
-            })
+            witness_key, key_err = _load_optional_witness_key_from_env()
+            if key_err:
+                passport_info["error"] = key_err
+            else:
+                check = verify_forensic_passport(
+                    doc,
+                    witness_key=witness_key,
+                    live_repo_root=Path(current_dir),
+                )
+                passport_info.update({
+                    "valid": check.valid,
+                    "sha256": (check.passport_sha256 or "")[:16],
+                    "errors": len(check.errors or []),
+                })
         except Exception as exc:
             passport_info["error"] = str(exc)
 
