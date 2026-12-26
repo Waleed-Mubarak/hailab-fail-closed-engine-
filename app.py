@@ -116,32 +116,50 @@ class SecureAuditLogger:
         self.log_path = os.path.join(current_dir, log_filename)
         self._io_lock = threading.Lock()
         self._cached_last_hash: Optional[str] = None
+        self._cached_sig: Optional[tuple[int, int]] = None
+
+    def _file_signature_unlocked(self) -> Optional[tuple[int, int]]:
+        if not os.path.exists(self.log_path):
+            return None
+        st = os.stat(self.log_path)
+        return (st.st_size, st.st_mtime_ns)
 
     def _get_last_hash_unlocked(self) -> str:
         if not os.path.exists(self.log_path):
+            self._cached_last_hash = None
+            self._cached_sig = None
             return GENESIS_HASH
         with open(self.log_path, "r", encoding="utf-8") as f:
             lines = [ln.strip() for ln in f.readlines() if ln.strip()]
         if not lines:
+            self._cached_last_hash = GENESIS_HASH
+            self._cached_sig = self._file_signature_unlocked()
             return GENESIS_HASH
         last = lines[-1]
         match = HASH_LINE_RE.match(last)
         if match:
-            return match.group("digest").lower()
-        if " | HASH:" in last:
-            return last.rsplit(" | HASH:", 1)[1].strip().lower()
-        return GENESIS_HASH
+            digest = match.group("digest").lower()
+        elif " | HASH:" in last:
+            digest = last.rsplit(" | HASH:", 1)[1].strip().lower()
+        else:
+            digest = GENESIS_HASH
+        self._cached_last_hash = digest
+        self._cached_sig = self._file_signature_unlocked()
+        return digest
 
     def log_event(self, event_type: str, details: str, severity: str = "INFO"):
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         with self._io_lock:
-            if not os.path.exists(self.log_path):
+            current_sig = self._file_signature_unlocked()
+            if current_sig is None:
                 self._cached_last_hash = None
-            prev_hash = (
-                self._cached_last_hash
-                if self._cached_last_hash is not None
-                else self._get_last_hash_unlocked()
-            )
+                self._cached_sig = None
+                prev_hash = GENESIS_HASH
+            elif self._cached_last_hash is None or current_sig != self._cached_sig:
+                prev_hash = self._get_last_hash_unlocked()
+            else:
+                prev_hash = self._cached_last_hash
+
             body = f"[{timestamp}] [{severity}] [{event_type}] {details}"
             payload = f"{body} | PREV:{prev_hash}"
             digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -152,6 +170,7 @@ class SecureAuditLogger:
                     f.write(signed_entry)
                     f.flush()
                 self._cached_last_hash = digest.lower()
+                self._cached_sig = self._file_signature_unlocked()
             except OSError as exc:
                 print(f"[-] Failed to write audit log: {exc}")
 
@@ -177,13 +196,18 @@ def verify_audit_chain_status() -> dict:
     """التحقق الحي من سلامة بصمات SHA-256 وسلسلة PREV في سجل التدقيق"""
     lines = [ln for ln in audit_logger.read_lines() if ln.strip()]
     if not lines:
-        return {"status": "EMPTY", "entries": 0, "broken_at": None}
+        return {"status": "EMPTY", "entries": 0, "broken_at": None, "reason": None}
 
     expected_prev = GENESIS_HASH
     for idx, line in enumerate(lines, start=1):
         match = HASH_LINE_RE.match(line.strip())
         if not match:
-            return {"status": "BROKEN", "entries": len(lines), "broken_at": idx}
+            return {
+                "status": "BROKEN",
+                "entries": len(lines),
+                "broken_at": idx,
+                "reason": "regex_mismatch",
+            }
 
         body = match.group("body")
         prev_tag = match.group("prev")
@@ -192,7 +216,14 @@ def verify_audit_chain_status() -> dict:
         if prev_tag is not None:
             normalized_prev = GENESIS_HASH if prev_tag.lower() == "genesis" else prev_tag.lower()
             if normalized_prev != expected_prev:
-                return {"status": "BROKEN", "entries": len(lines), "broken_at": idx}
+                return {
+                    "status": "BROKEN",
+                    "entries": len(lines),
+                    "broken_at": idx,
+                    "reason": "prev_mismatch",
+                    "expected_prev": expected_prev,
+                    "actual_prev": normalized_prev,
+                }
             payload = f"{body} | PREV:{prev_tag}"
             expected_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16].lower()
         else:
@@ -200,11 +231,16 @@ def verify_audit_chain_status() -> dict:
             expected_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16].lower()
 
         if digest != expected_digest:
-            return {"status": "BROKEN", "entries": len(lines), "broken_at": idx}
+            return {
+                "status": "BROKEN",
+                "entries": len(lines),
+                "broken_at": idx,
+                "reason": "hash_mismatch",
+            }
 
         expected_prev = digest
 
-    return {"status": "VERIFIED", "entries": len(lines), "broken_at": None}
+    return {"status": "VERIFIED", "entries": len(lines), "broken_at": None, "reason": None}
 
 
 def apply_real_kernel_hardening() -> dict:
