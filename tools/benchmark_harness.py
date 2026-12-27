@@ -253,7 +253,7 @@ def _run_single_iteration(
         "tamper_ok": tamper_ok,
         "sealed_ok": sealed_ok,
         "injection_ok": injection_ok,
-        "bypass_ok": bypass_ok,
+        "bypass_ok": bypass_blocked,
         "corrupt_ok": corrupt_ok,
         "zeroize_ok": z_clean,
     }
