@@ -1,0 +1,10 @@
+{
+  "schema_version": "hailab.policy_signature.v1",
+  "policy_schema_version": "hailab.fail_closed_policy.v1",
+  "policy_id": "hailab-default-agent-policy",
+  "policy_version": "1.0.0",
+  "policy_sha256": "8a31b1d64698fc1af49ecc186f593e4ed56d13438f4ac6077037e55e48abf6bd",
+  "public_key_sha256": "f46cef0944ad48cd495d1b00dbf181f5e852bf3f5518277933c5575389bd0cf3",
+  "signature_alg": "Ed25519",
+  "signature_b64": "u/6jMoeRCj1cboMlG6aUTpHsmgQVuxQU/q7ppTf5sA99g8kazZTPig/z/n6CVVKi2soBLt31HGt/sAln8BhlBA=="
+}
