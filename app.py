@@ -27,6 +27,7 @@ for path in (current_dir, src_dir):
         sys.path.insert(0, path)
 
 from frozen_worker_supervisor import FrozenWorkerSupervisor
+from policy_signer import verify_policy as verify_ed25519_policy
 from tools.forensic_bundle import verify_bundle
 from tools.forensic_companion import build_engine_report, save_report
 from tools.forensic_passport import (
@@ -227,7 +228,6 @@ def verify_audit_chain_status() -> dict:
             payload = f"{body} | PREV:{prev_tag}"
             expected_digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16].lower()
         else:
-            # توافق عكسي مع الأسطر القديمة غير المربوطة بـ PREV
             expected_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16].lower()
 
         if digest != expected_digest:
@@ -269,7 +269,6 @@ class RealHardwareMemoryVault:
     def __init__(self):
         raw_key = AESGCM.generate_key(bit_length=256)
         self._key_vault = LockedKeyBuffer(raw_key)
-        # محاولة تقليل بقاء النسخة المؤقتة في الذاكرة قدر الإمكان
         del raw_key
 
         self._aesgcm = AESGCM(self._key_vault.to_bytes())
@@ -488,17 +487,81 @@ def _get_or_create_supervisor() -> FrozenWorkerSupervisor:
         return worker_supervisor
 
 
+def _resolve_policy_paths(root: Path) -> tuple[Optional[Path], Optional[Path], Optional[Path]]:
+    policy_candidates = [
+        root / "tools" / "policy.json",
+        root / "policy.json",
+    ]
+    policy_path = next((p for p in policy_candidates if p.exists()), None)
+
+    sig_candidates = []
+    if policy_path is not None:
+        sig_candidates.append(policy_path.with_suffix(".sig.json"))
+    sig_candidates.extend([
+        root / "tools" / "policy.sig.json",
+        root / "policy.sig.json",
+    ])
+    sig_path = next((p for p in sig_candidates if p.exists()), None)
+
+    pub_candidates = [
+        root / "keys" / "policy_ed25519.pub",
+        root / "policy_ed25519_pub.pem",
+        root / "tools" / "policy_ed25519_pub.pem",
+    ]
+    pub_path = next((p for p in pub_candidates if p.exists()), None)
+    return policy_path, sig_path, pub_path
+
+
 def _get_policy_status_snapshot() -> dict:
-    policy_path = Path(current_dir) / "tools" / "policy.json"
-    sig_path = Path(current_dir) / "tools" / "policy.sig.json"
+    root = Path(current_dir)
+    policy_path, sig_path, pub_key_path = _resolve_policy_paths(root)
+
+    policy_present = policy_path is not None
+    sig_present = sig_path is not None
+    pub_present = pub_key_path is not None
+    policy_sha256 = (
+        hashlib.sha256(policy_path.read_bytes()).hexdigest()
+        if policy_path is not None
+        else None
+    )
+
+    signature_verified = False
+    verify_errors: list[str] = []
+    public_key_sha256: Optional[str] = None
+
+    if policy_present and sig_present and pub_present:
+        ok, report = verify_ed25519_policy(policy_path, sig_path, pub_key_path)
+        signature_verified = bool(ok)
+        verify_errors = list(report.get("errors", []))
+        public_key_sha256 = report.get("public_key_sha256")
+    elif not policy_present:
+        verify_errors = ["POLICY_MISSING"]
+    elif not sig_present:
+        verify_errors = ["SIGNATURE_ARTIFACT_MISSING"]
+    else:
+        verify_errors = ["TRUSTED_PUBLIC_KEY_MISSING"]
+
+    if signature_verified:
+        status_label = "SIGNED / VERIFIED"
+    elif policy_present and sig_present:
+        status_label = "SIGNATURE_INVALID"
+    elif policy_present:
+        status_label = "UNSIGNED / PRESENT"
+    else:
+        status_label = "MISSING"
+
     return {
-        "policy_present": policy_path.exists(),
-        "signature_artifact_present": sig_path.exists(),
-        "policy_sha256": (
-            hashlib.sha256(policy_path.read_bytes()).hexdigest()
-            if policy_path.exists()
-            else None
-        ),
+        "policy_path": str(policy_path.relative_to(root)) if policy_path is not None else None,
+        "sig_path": str(sig_path.relative_to(root)) if sig_path is not None else None,
+        "public_key_path": str(pub_key_path.relative_to(root)) if pub_key_path is not None else None,
+        "policy_present": policy_present,
+        "signature_artifact_present": sig_present,
+        "public_key_present": pub_present,
+        "signature_verified": signature_verified,
+        "status_label": status_label,
+        "policy_sha256": policy_sha256,
+        "public_key_sha256": public_key_sha256,
+        "verify_errors": verify_errors,
     }
 
 
@@ -705,8 +768,9 @@ def run_pytest():
         "[4] Forensic Black-Box Recorder ........ ARMED (Encrypted AES-GCM output ready)",
     ]
 
-    q = multiprocessing.Queue()
-    p = multiprocessing.Process(target=_isolated_worker_task, args=(q, False))
+    spawn_ctx = multiprocessing.get_context("spawn")
+    q = spawn_ctx.Queue()
+    p = spawn_ctx.Process(target=_isolated_worker_task, args=(q, False))
     try:
         p.start()
         p.join(timeout=3)
@@ -1151,7 +1215,7 @@ def api_copilot():
     lines = [
         f"Gate: {snap['gate_state']} | Purged: {snap['is_purged']} | mlock: {snap['mlock_status']}",
         f"Audit Chain: {chain['status']} ({chain['entries']} entries)",
-        f"Policy: present={policy['policy_present']}, sig={policy['signature_artifact_present']}",
+        f"Policy: {policy['status_label']} (verified={policy['signature_verified']}, present={policy['policy_present']}, sig={policy['signature_artifact_present']})",
     ]
     if passport_info.get("available"):
         lines.append(
