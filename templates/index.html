@@ -503,12 +503,21 @@
       document.getElementById("kpiBlackboxSub").textContent = bb ? `Sealed: ${bb.timestamp}` : "No seal yet";
 
       const pol = data.policy || {};
-      const sigOk = Boolean(pol.signature_artifact_present);
-      document.getElementById("kpiPolicy").textContent = sigOk ? "SIGNED / PRESENT" : "UNSIGNED / PRESENT";
-      document.getElementById("kpiPolicySha").textContent = "SHA-256: " + (pol.policy_sha256 || "--").slice(0, 20) + "...";
+      const sigVerified = Boolean(pol.signature_verified);
+      const sigPresent = Boolean(pol.signature_artifact_present);
+      const policyLabel =
+        pol.status_label ||
+        (sigVerified ? "SIGNED / VERIFIED" : (sigPresent ? "UNSIGNED / PRESENT" : "MISSING"));
+      const policyShaShort = pol.policy_sha256
+        ? pol.policy_sha256.slice(0, 20) + "..."
+        : "--";
+
+      document.getElementById("kpiPolicy").textContent = policyLabel;
+      document.getElementById("kpiPolicySha").textContent = "SHA-256: " + policyShaShort;
+
       const polPill = document.getElementById("policyPill");
-      polPill.textContent = sigOk ? "POLICY: SIGNED" : "POLICY: UNSIGNED / PRESENT";
-      polPill.className = "pill " + (sigOk ? "ok" : "warn");
+      polPill.textContent = "POLICY: " + policyLabel;
+      polPill.className = "pill " + (sigVerified ? "ok" : (sigPresent ? "warn" : "crit"));
     }
 
     async function loadLogs() {
