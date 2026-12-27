@@ -1,1017 +1,574 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HAI LAB // Fail-Closed Engine</title>
+  <title>HAI Lab // Fail-Closed &amp; Zeroization Console</title>
   <style>
     :root {
-      --bg: #070b12;
-      --panel: #0e1522;
-      --panel-2: #131c2e;
-      --border: #1e2d47;
-      --text: #e6edf7;
-      --muted: #8b9bb4;
-      --ok: #16a34a;
-      --warn: #eab308;
-      --crit: #ef4444;
+      --bg: #070b14;
+      --panel: #0d1424;
+      --panel-2: #111b30;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
       --accent: #38bdf8;
+      --accent-2: #22d3ee;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --crit: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     }
-    * { box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; }
-    .container { max-width: 1200px; margin: 0 auto; display: grid; gap: 16px; }
-    .header {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-      padding: 16px 20px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
-    }
-    .title { font-size: 18px; font-weight: 700; letter-spacing: 0.5px; }
-    .mini-pulse {
-      margin-top: 10px;
-      background: #070c16;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px 12px;
-      display: grid;
-      gap: 4px;
-    }
-    .mini-pulse-top {
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at 15% 0%, rgba(56, 189, 248, 0.08), transparent 40%), var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
       display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 11px;
+      min-height: 100vh;
     }
-    .mini-pulse-left {
+
+    /* Sidebar */
+    aside {
+      width: 248px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 18px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+
+    .brand {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
+      padding: 6px 8px;
     }
-    .pulse-dot {
-      width: 8px;
-      height: 8px;
+    .brand-dot {
+      width: 10px;
+      height: 10px;
       border-radius: 50%;
       background: var(--ok);
-      display: inline-block;
+      box-shadow: 0 0 12px var(--ok);
     }
-    .pulse-state-pill {
-      padding: 2px 8px;
-      border-radius: 999px;
+    .brand-title { font-weight: 700; font-size: 14px; letter-spacing: 0.4px; }
+    .brand-sub { font-size: 11px; color: var(--muted); }
+
+    .nav-label {
       font-size: 10px;
-      font-weight: 700;
-      border: 1px solid rgba(22,163,74,0.45);
-      background: rgba(22,163,74,0.14);
-      color: #4ade80;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: var(--muted);
+      padding: 0 10px 6px;
     }
-    .pulse-state-pill.crit {
-      border-color: rgba(239,68,68,0.55);
-      background: rgba(239,68,68,0.16);
-      color: #f87171;
-    }
-    .pulse-state-pill.warn {
-      border-color: rgba(234,179,8,0.55);
-      background: rgba(234,179,8,0.16);
-      color: #facc15;
-    }
-    .mini-pulse-snippet {
-      font-size: 11px;
-      color: #93c5fd;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .badges { display: flex; flex-wrap: wrap; gap: 8px; }
-    .badge {
-      padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
-      border: 1px solid var(--border); background: var(--panel-2); color: var(--accent);
-    }
-    .badge.ok { color: #4ade80; border-color: rgba(22,163,74,0.45); }
-    .badge.warn { color: #facc15; border-color: rgba(234,179,8,0.45); }
-    .badge.crit { color: #f87171; border-color: rgba(239,68,68,0.45); }
-    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
-    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
-    .card {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
-    }
-    .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
-    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
-    .card-head h3 { margin: 0; }
-    .head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    .val { font-size: 15px; font-weight: 700; word-break: break-word; }
-    .sub-val { font-size: 11px; color: var(--muted); margin-top: 6px; word-break: break-all; }
-    .hex-box {
-      background: #05080d; border: 1px solid var(--border); border-radius: 8px;
-      padding: 12px; font-size: 12px; color: #93c5fd; word-break: break-all; line-height: 1.5;
-    }
-    .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    button, select, input.btn-sm {
-      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-      padding: 10px 14px; border-radius: 8px; font-size: 12px; font-weight: 700;
-      transition: opacity 0.15s ease, border-color 0.15s ease;
-    }
-    button { cursor: pointer; }
-    select { min-width: 240px; max-width: 100%; }
-    button.btn-sm, select.btn-sm, input.btn-sm { padding: 6px 10px; font-size: 11px; }
-    input.btn-sm { width: 72px; }
-    button:hover:not(:disabled), select:hover:not(:disabled), input.btn-sm:hover:not(:disabled) { border-color: var(--accent); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    button.warn { border-color: rgba(234,179,8,0.5); color: #facc15; }
-    button.crit { border-color: rgba(239,68,68,0.6); color: #f87171; }
-    button.ok-btn { border-color: rgba(22,163,74,0.55); color: #4ade80; }
-    pre.console {
-      background: #05080d; border: 1px solid var(--border); border-radius: 8px;
-      padding: 12px; font-size: 12px; max-height: 240px; overflow: auto; margin: 0; white-space: pre-wrap;
-    }
-    .timeline { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; font-size: 12px; }
-    .timeline li {
-      padding: 8px 10px; border-radius: 6px; background: var(--panel-2); border-left: 3px solid var(--border);
-      display: flex; justify-content: space-between; gap: 8px;
-    }
-    .timeline li.done { border-left-color: var(--ok); }
-    .timeline li.active { border-left-color: var(--crit); }
-    .metrics-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
-    .diff-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 10px; }
-    .metric-box { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; text-align: center; }
-    .metric-box span { display: block; font-size: 11px; color: var(--muted); }
-    .metric-box strong { font-size: 15px; margin-top: 4px; display: block; word-break: break-word; }
-    @media (max-width: 680px) {
-      .metrics-row, .diff-row { grid-template-columns: repeat(2, 1fr); }
-    }
-
-    /* HAI LAB AI FORENSIC COPILOT (READ-ONLY FLOATING WIDGET) */
-    #ai-copilot-toggle {
-      position: fixed;
-      bottom: 18px;
-      right: 18px;
-      z-index: 9999;
-      background: #0b192c;
-      color: #38bdf8;
-      border: 1px solid #0284c7;
-      border-radius: 6px;
-      padding: 10px 14px;
-      font-family: monospace;
-      font-size: 12px;
-      font-weight: bold;
+    .nav-btn {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 13px;
       cursor: pointer;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      transition: 0.15s ease;
     }
-    #ai-copilot-toggle:hover { background: #102a4c; }
+    .nav-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+    .nav-btn.active {
+      color: #fff;
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.35);
+    }
 
-    #ai-copilot-panel {
-      display: none;
+    .aside-foot {
+      margin-top: auto;
+      padding: 10px;
+      border-radius: 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .aside-foot input {
+      width: 100%;
+      margin-top: 6px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    /* Main */
+    main {
+      flex: 1;
+      padding: 20px 24px 48px;
+      max-width: 1360px;
+      margin: 0 auto;
+      width: 100%;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 700; }
+    .meta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.08); }
+    .pill.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.08); }
+    .pill.crit { color: var(--crit); border-color: rgba(239, 68, 68, 0.4); background: rgba(239, 68, 68, 0.12); }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .card-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+    .card-val { font-size: 17px; font-weight: 700; margin-top: 6px; font-family: var(--mono); }
+    .card-sub { font-size: 11px; color: var(--muted); margin-top: 4px; font-family: var(--mono); word-break: break-all; }
+
+    /* Controls */
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    button.act {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.15s ease;
+    }
+    button.act:hover { border-color: var(--accent); color: #fff; }
+    button.act.primary { background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.45); color: #e0f2fe; }
+    button.act.warn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.45); color: #fef3c7; }
+    button.act.danger { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.5); color: #fee2e2; }
+
+    /* Panels */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.2fr 1fr;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 980px) {
+      aside { display: none; }
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .section-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+
+    pre.code-box {
+      margin: 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #050811;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: #cbd5e1;
+      max-height: 280px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    /* Copilot Drawer */
+    .copilot-box {
       position: fixed;
-      bottom: 64px;
       right: 18px;
+      bottom: 18px;
       width: 360px;
       max-width: calc(100vw - 36px);
-      height: 430px;
-      z-index: 9999;
-      background: #081220;
-      border: 1px solid #0284c7;
-      border-radius: 8px;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.8);
-      font-family: monospace;
-      color: #e2e8f0;
-      flex-direction: column;
+      background: var(--panel);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 12px;
+      box-shadow: 0 18px 45px rgba(0, 0, 0, 0.55);
       overflow: hidden;
+      z-index: 40;
     }
-    #ai-copilot-header {
-      background: #0f233c;
-      padding: 10px 12px;
-      border-bottom: 1px solid #1e3a5f;
+    .copilot-hdr {
       display: flex;
-      justify-content: space-between;
       align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      background: rgba(56, 189, 248, 0.12);
       font-size: 12px;
+      font-weight: 600;
     }
-    .copilot-badge {
-      background: #064e3b;
-      color: #34d399;
-      padding: 2px 6px;
-      border-radius: 4px;
-      font-size: 10px;
-    }
-    #ai-copilot-actions {
-      display: flex;
-      gap: 6px;
-      padding: 8px;
-      background: #0b192c;
-      border-bottom: 1px solid #1e3a5f;
-      flex-wrap: wrap;
-    }
-    .copilot-chip {
-      background: #132c4e;
-      color: #7dd3fc;
-      border: 1px solid #0369a1;
-      border-radius: 4px;
-      padding: 4px 8px;
-      font-size: 11px;
-      cursor: pointer;
-      font-family: monospace;
-    }
-    .copilot-chip:hover { background: #1d4ed8; color: #fff; }
-    #ai-copilot-messages {
+    .copilot-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+    .copilot-row { display: flex; gap: 6px; }
+    .copilot-row input {
       flex: 1;
-      padding: 10px;
-      overflow-y: auto;
+      padding: 7px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
       font-size: 12px;
-      line-height: 1.5;
-    }
-    .msg-ai {
-      background: #0f233c;
-      border-left: 3px solid #38bdf8;
-      padding: 8px;
-      margin-bottom: 8px;
-      border-radius: 4px;
-      white-space: pre-wrap;
-    }
-    .msg-user {
-      background: #1e293b;
-      border-right: 3px solid #94a3b8;
-      padding: 8px;
-      margin-bottom: 8px;
-      border-radius: 4px;
-      text-align: right;
-    }
-    #ai-copilot-input-row {
-      display: flex;
-      border-top: 1px solid #1e3a5f;
-      background: #0b192c;
-    }
-    #ai-copilot-input {
-      flex: 1;
-      background: transparent;
-      border: none;
-      color: #f8fafc;
-      padding: 10px;
-      font-family: monospace;
-      font-size: 12px;
-      outline: none;
-    }
-    #ai-copilot-send {
-      background: #0284c7;
-      color: #fff;
-      border: none;
-      padding: 0 14px;
-      font-family: monospace;
-      font-weight: bold;
-      cursor: pointer;
     }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="header">
-      <div style="flex: 1 1 520px; min-width: 260px;">
-        <div class="title">HAI LAB // FAIL-CLOSED ENGINE</div>
-        <div style="font-size: 11px; color: var(--accent); margin-top: 3px;">
-          Seal before scrub: snapshot sealed first, then volatile RAM zeroized and locked.
-        </div>
-        <div style="font-size: 12px; color: var(--muted); margin-top: 4px;" id="pulse-line">Initializing kernel telemetry...</div>
+  <aside>
+    <div class="brand">
+      <div class="brand-dot" id="brandDot"></div>
+      <div>
+        <div class="brand-title">HAI LAB GUARD</div>
+        <div class="brand-sub">Fail-Closed &amp; MCP Console</div>
+      </div>
+    </div>
 
-        <div class="mini-pulse" id="mini-pulse-card">
-          <div class="mini-pulse-top">
-            <div class="mini-pulse-left">
-              <span class="pulse-dot" id="mini-pulse-dot"></span>
-              <span class="pulse-state-pill" id="mini-pulse-state">SECURE_ACTIVE</span>
-              <span id="mini-pulse-count" style="color: var(--muted);">PULSES: 0</span>
-            </div>
-            <span id="mini-pulse-pid" style="color: var(--muted);">PID: --</span>
+    <div>
+      <div class="nav-label">Command Views</div>
+      <button class="nav-btn active" data-tab="overview">Overview</button>
+      <button class="nav-btn" data-tab="forensics">Passport &amp; Diff</button>
+      <button class="nav-btn" data-tab="supervisor">Supervisor &amp; Bundles</button>
+      <button class="nav-btn" data-tab="audit">Audit Chain &amp; Logs</button>
+    </div>
+
+    <div class="aside-foot">
+      <div>Optional Admin Token (<code>X-Hailab-Token</code>)</div>
+      <input id="adminToken" type="password" placeholder="Leave empty if unset" />
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <div>
+        <h1>Fail-Closed Guardrail &amp; Zeroization Console</h1>
+        <div class="card-sub" id="pulseLine">Connecting to SSE telemetry stream...</div>
+      </div>
+      <div class="meta-row">
+        <span class="pill ok" id="gatePill">GATE: LOADING</span>
+        <span class="pill warn" id="policyPill">POLICY: CHECKING</span>
+        <span class="pill" id="chainPill">CHAIN: --</span>
+      </div>
+    </header>
+
+    <!-- Top KPI Cards -->
+    <section class="kpi-grid">
+      <div class="card">
+        <div class="card-title">Memory Pinning (mlock)</div>
+        <div class="card-val" id="kpiMlock">--</div>
+        <div class="card-sub" id="kpiAddr">PID: --</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Audit Chain Integrity</div>
+        <div class="card-val" id="kpiChain">--</div>
+        <div class="card-sub" id="kpiChainSub">Entries: --</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Forensic Black-Box</div>
+        <div class="card-val" id="kpiBlackbox">--</div>
+        <div class="card-sub" id="kpiBlackboxSub">Sealed: --</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Policy Artifact Status</div>
+        <div class="card-val" id="kpiPolicy">--</div>
+        <div class="card-sub" id="kpiPolicySha">SHA-256: --</div>
+      </div>
+    </section>
+
+    <!-- Action Toolbar -->
+    <section class="toolbar">
+      <button class="act primary" onclick="runAuditCheck()">Run Kernel Audit</button>
+      <button class="act" onclick="postAction('/run/fuzz')">Inject Tamper Fuzz</button>
+      <button class="act warn" onclick="postAction('/run/zeroize')">Purge Memory (Zeroize)</button>
+      <button class="act danger" onclick="postAction('/run/panic')">Emergency Panic</button>
+      <button class="act" onclick="postAction('/api/demo/reset')">Reset Lab Vault</button>
+      <button class="act primary" onclick="postAction('/api/passport/create')">Create Passport</button>
+      <button class="act" onclick="postAction('/api/companion/refresh')">Refresh Diff</button>
+    </section>
+
+    <!-- Overview Tab -->
+    <section class="tab-pane active" id="tab-overview">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-head">
+            <h2>Volatile RAM Buffer Hex Dump</h2>
+            <button class="act" onclick="copyHex()">Copy Hex</button>
           </div>
-          <div class="mini-pulse-snippet" id="mini-pulse-snippet">Awaiting /stream-code-pulse...</div>
+          <pre class="code-box" id="hexDump">Loading...</pre>
         </div>
-      </div>
-      <div class="badges">
-        <span class="badge" id="mode-badge">MODE: LAB / DEMO</span>
-        <span class="badge ok" id="system-badge">STATUS: LOADING</span>
-        <span class="badge" id="prctl-badge">PRCTL: --</span>
-      </div>
-    </div>
-
-    <div class="grid-4">
-      <div class="card">
-        <h3>Memory Pinning (mlock)</h3>
-        <div class="val" id="mlock-val">--</div>
-      </div>
-      <div class="card">
-        <h3>Audit Chain Integrity</h3>
-        <div class="val" id="chain-val">--</div>
-      </div>
-      <div class="card">
-        <h3>Forensic Black-Box</h3>
-        <div class="val" id="blackbox-val">ARMED (.enc)</div>
-      </div>
-      <div class="card">
-        <h3>Policy Artifact Status</h3>
-        <div class="val" id="policy-val">--</div>
-        <div class="sub-val" id="policy-meta">Checking tools/policy.json...</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h3>Volatile RAM Buffer Hex Dump</h3>
-        <button type="button" class="btn-sm" onclick="copyTextFromId('hex-dump', this)">COPY HEX</button>
-      </div>
-      <div class="hex-box" id="hex-dump">Loading buffer...</div>
-    </div>
-
-    <div class="card">
-      <h3>Controls</h3>
-      <div class="actions" id="controls-bar">
-        <button class="ctrl-btn" onclick="runAction('/run/pytest')">RUN KERNEL AUDIT</button>
-        <button class="ctrl-btn warn" onclick="runAction('/run/fuzz')">INJECT TAMPER FUZZ</button>
-        <button class="ctrl-btn warn" onclick="runAction('/run/zeroize')">PURGE MEMORY (ZEROIZE)</button>
-        <button class="ctrl-btn crit" onclick="runAction('/run/panic')">EMERGENCY PANIC (FAIL-CLOSED)</button>
-        <button class="ctrl-btn" onclick="refreshAll()">REFRESH TELEMETRY</button>
-        <button type="button" class="ctrl-btn ok-btn" id="reset-demo-btn" onclick="resetDemoState()">RESET DEMO STATE</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h3>Frozen Worker Supervisor (/supervisor/*)</h3>
-        <div class="head-actions">
-          <button type="button" class="btn-sm ok-btn sup-btn" onclick="supervisorStart()">START SUPERVISOR</button>
-          <button type="button" class="btn-sm sup-btn" onclick="supervisorRefreshStatus()">REFRESH STATUS</button>
-          <label style="font-size: 11px; color: var(--muted);">
-            Grace (s):
-            <input id="supervisor-grace-timeout" class="btn-sm" type="number" step="0.1" min="0.1" value="0.5" />
-          </label>
-          <button type="button" class="btn-sm crit sup-btn" onclick="supervisorTerminate()">FAIL-CLOSED TERMINATE</button>
+        <div class="card">
+          <div class="section-head">
+            <h2>Command &amp; Audit Output</h2>
+            <button class="act" onclick="refreshAll()">Refresh Telemetry</button>
+          </div>
+          <pre class="code-box" id="commandOutput">Ready.</pre>
         </div>
-      </div>
-      <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;" id="supervisor-meta">
-        Worker PID: -- | Watchdog PID: -- | Worker Alive: -- | Watchdog Alive: --
-      </div>
-      <pre class="console" id="supervisor-box">Ready — click "REFRESH STATUS" or "START SUPERVISOR".</pre>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <h3>Fail-Closed Lockdown Timeline</h3>
-        <ul class="timeline" id="lockdown-timeline">
-          <li id="step-1"><span>1. Forensic Black-Box Sealed (.enc)</span><strong id="t-1">PENDING</strong></li>
-          <li id="step-2"><span>2. RAM Buffer Zeroized (memset 0x00)</span><strong id="t-2">PENDING</strong></li>
-          <li id="step-3"><span>3. Memory Pages Unlocked (munlock)</span><strong id="t-3">PENDING</strong></li>
-          <li id="step-4"><span>4. Fail-Closed State Enforced</span><strong id="t-4">PENDING</strong></li>
-        </ul>
       </div>
 
       <div class="card">
-        <h3>Prometheus Metrics Summary (/metrics)</h3>
-        <div class="metrics-row">
-          <div class="metric-box"><span>mlocked</span><strong id="m-mlocked">0</strong></div>
-          <div class="metric-box"><span>purged</span><strong id="m-purged">0</strong></div>
-          <div class="metric-box"><span>isolated</span><strong id="m-isolated">0</strong></div>
-          <div class="metric-box"><span>sealed</span><strong id="m-sealed">0</strong></div>
+        <div class="section-head">
+          <h2>Recent Tamper-Evident Audit Logs</h2>
+          <button class="act" onclick="loadLogs()">Reload Logs</button>
         </div>
-        <div style="font-size: 11px; color: var(--muted); margin-top: 10px;" id="blackbox-meta">No black-box sealed yet in this session.</div>
+        <pre class="code-box" id="auditLogsBox">Loading logs...</pre>
       </div>
-    </div>
+    </section>
 
-    <div class="card">
-      <div class="card-head">
-        <h3>Ed25519 Signed Forensic Bundles (/api/bundles)</h3>
-        <div class="head-actions">
-          <select id="bundle-select" class="btn-sm">
-            <option value="">No bundles found</option>
-          </select>
-          <button type="button" class="btn-sm" onclick="loadBundlesList()">RELOAD LIST</button>
-          <button type="button" class="btn-sm ok-btn" id="verify-bundle-btn" onclick="verifySelectedBundle(false)">VERIFY BUNDLE</button>
-          <button type="button" class="btn-sm" onclick="verifySelectedBundle(true)">VERIFY + LOG LEDGER</button>
-          <button type="button" class="btn-sm" onclick="copyTextFromId('bundle-verify-box', this)">COPY JSON</button>
+    <!-- Forensics Tab -->
+    <section class="tab-pane" id="tab-forensics">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-head">
+            <h2>Forensic Passport (/forensic/passport)</h2>
+            <button class="act primary" onclick="postAction('/api/passport/create')">Generate &amp; Verify</button>
+          </div>
+          <pre class="code-box" id="passportJson">Loading...</pre>
         </div>
-      </div>
-      <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;" id="bundle-meta">
-        Checks Ed25519 signature, artifact SHA-256 digests, allowlist, and semantic telemetry consistency.
-      </div>
-      <pre class="console" id="bundle-verify-box">Select a .tar.gz bundle from reports/bundles to verify.</pre>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <h3>Companion Forensic Report (/forensic/companion)</h3>
-        <div class="head-actions">
-          <button type="button" class="btn-sm" onclick="refreshCompanion()">REFRESH VIEW</button>
-          <button type="button" class="btn-sm ok-btn" id="regen-companion-btn" onclick="regenerateCompanion()">GENERATE FRESH SNAPSHOT</button>
-          <button type="button" class="btn-sm" onclick="copyTextFromId('companion-box', this)">COPY JSON</button>
+        <div class="card">
+          <div class="section-head">
+            <h2>Companion Diff (/forensic/companion)</h2>
+            <button class="act" onclick="postAction('/api/companion/refresh')">Refresh Companion</button>
+          </div>
+          <pre class="code-box" id="companionJson">Loading...</pre>
         </div>
       </div>
-      <div class="diff-row">
-        <div class="metric-box"><span>changed</span><strong id="diff-changed">--</strong></div>
-        <div class="metric-box"><span>audit_log_line_delta</span><strong id="diff-lines">--</strong></div>
-        <div class="metric-box"><span>blackbox_sha256_changed</span><strong id="diff-bb">--</strong></div>
-      </div>
-      <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;" id="companion-meta">Loading companion report...</div>
-      <pre class="console" id="companion-box">Loading...</pre>
-    </div>
+    </section>
 
-    <div class="card">
-      <div class="card-head">
-        <h3>Forensic Passport (/forensic/passport)</h3>
-        <div class="head-actions">
-          <button type="button" class="btn-sm ok-btn" id="gen-passport-btn" onclick="createForensicPassport()">GENERATE PASSPORT</button>
-          <button type="button" class="btn-sm" onclick="refreshPassport()">VERIFY PASSPORT</button>
-          <button type="button" class="btn-sm" onclick="copyTextFromId('passport-box', this)">COPY JSON</button>
+    <!-- Supervisor & Bundles Tab -->
+    <section class="tab-pane" id="tab-supervisor">
+      <div class="grid-2">
+        <div class="card">
+          <div class="section-head">
+            <h2>Frozen Worker Supervisor</h2>
+            <div style="display:flex;gap:6px;">
+              <button class="act primary" onclick="postAction('/supervisor/start')">Start</button>
+              <button class="act danger" onclick="postAction('/supervisor/terminate')">Terminate</button>
+            </div>
+          </div>
+          <pre class="code-box" id="supervisorJson">Loading...</pre>
+        </div>
+        <div class="card">
+          <div class="section-head">
+            <h2>Audit Bundles (/api/bundles)</h2>
+            <button class="act" onclick="loadBundles()">List Bundles</button>
+          </div>
+          <pre class="code-box" id="bundlesJson">Loading...</pre>
         </div>
       </div>
-      <div style="font-size: 11px; color: var(--muted); margin-bottom: 10px;" id="passport-meta">Loading forensic passport status...</div>
-      <pre class="console" id="passport-box">Loading...</pre>
-    </div>
+    </section>
 
-    <div class="grid-2">
+    <!-- Audit Chain Tab -->
+    <section class="tab-pane" id="tab-audit">
       <div class="card">
-        <div class="card-head">
-          <h3>Command & Audit Output</h3>
-          <button type="button" class="btn-sm" onclick="copyTextFromId('output-box', this)">COPY</button>
+        <div class="section-head">
+          <h2>Forensic Summary (/forensic/summary)</h2>
+          <button class="act" onclick="loadSummary()">Refresh Summary</button>
         </div>
-        <pre class="console" id="output-box">Ready.</pre>
+        <pre class="code-box" id="summaryJson">Loading...</pre>
       </div>
-      <div class="card">
-        <div class="card-head">
-          <h3>Recent Tamper-Evident Audit Logs (/audit/logs)</h3>
-          <button type="button" class="btn-sm" onclick="copyTextFromId('logs-box', this)">COPY LOGS</button>
-        </div>
-        <pre class="console" id="logs-box">Loading logs...</pre>
+    </section>
+  </main>
+
+  <!-- Read-only Audit Copilot -->
+  <div class="copilot-box">
+    <div class="copilot-hdr">
+      <span>HAI LAB // AUDIT COPILOT</span>
+      <span class="pill ok" style="padding:2px 7px;font-size:10px;">READ-ONLY</span>
+    </div>
+    <div class="copilot-body">
+      <pre class="code-box" id="copilotAnswer" style="max-height:130px;">Ask about state, hashes, or bundle...</pre>
+      <div class="copilot-row">
+        <input id="copilotInput" type="text" placeholder="Ask about state, hashes, or bundle..." />
+        <button class="act primary" onclick="askCopilot()">Ask</button>
       </div>
-    </div>
-  </div>
-
-  <button id="ai-copilot-toggle" type="button" onclick="toggleCopilot()">[AI COPILOT // READ-ONLY]</button>
-
-  <div id="ai-copilot-panel">
-    <div id="ai-copilot-header">
-      <span><strong>HAI LAB</strong> // AUDIT COPILOT</span>
-      <span class="copilot-badge">NO-EXEC / SAFE</span>
-    </div>
-    <div id="ai-copilot-actions">
-      <button class="copilot-chip" type="button" onclick="runQuickDiag('passport')">Verify Passport</button>
-      <button class="copilot-chip" type="button" onclick="runQuickDiag('companion')">Diff Analysis</button>
-      <button class="copilot-chip" type="button" onclick="runQuickDiag('logs')">Audit Logs</button>
-    </div>
-    <div id="ai-copilot-messages">
-      <div class="msg-ai">Ready. Read-only telemetry observer attached to localhost:8501. Select a diagnostic chip or ask about Passport, Companion diff, or Audit logs.</div>
-    </div>
-    <div id="ai-copilot-input-row">
-      <input id="ai-copilot-input" type="text" placeholder="Ask about state, hashes, or bundle..." onkeydown="if(event.key==='Enter') sendCopilotQuery()">
-      <button id="ai-copilot-send" type="button" onclick="sendCopilotQuery()">ASK</button>
     </div>
   </div>
 
   <script>
-    let lastHexValue = "";
-    let pulseCount = 0;
-
-    async function copyTextFromId(elementId, btnEl) {
-      const el = document.getElementById(elementId);
-      if (!el) return;
-      const text = el.textContent || "";
-      try {
-        await navigator.clipboard.writeText(text);
-        if (btnEl) {
-          const orig = btnEl.textContent;
-          btnEl.textContent = "COPIED";
-          setTimeout(() => { btnEl.textContent = orig; }, 1200);
-        }
-      } catch (_) {}
-    }
-
-    function applySystemBadge(statusText, isIsolated, isPurged) {
-      const sysBadge = document.getElementById("system-badge");
-      if (!statusText) return;
-      if (isIsolated || statusText === "ISOLATED_LOCKDOWN") {
-        sysBadge.textContent = `STATUS: ${statusText}`;
-        sysBadge.className = "badge crit";
-      } else if (isPurged || statusText === "MEMORY_PURGED") {
-        sysBadge.textContent = "STATUS: MEMORY PURGED (UNPINNED)";
-        sysBadge.className = "badge warn";
-      } else {
-        sysBadge.textContent = `STATUS: ${statusText}`;
-        sysBadge.className = "badge ok";
-      }
-    }
-
-    function updateMiniPulse(stateText, snippetText, pidValue, tone) {
-      const dot = document.getElementById("mini-pulse-dot");
-      const pill = document.getElementById("mini-pulse-state");
-      const countEl = document.getElementById("mini-pulse-count");
-      const pidEl = document.getElementById("mini-pulse-pid");
-      const snipEl = document.getElementById("mini-pulse-snippet");
-
-      const resolvedState = stateText || "SECURE_ACTIVE";
-      pill.textContent = resolvedState;
-      pill.className = "pulse-state-pill" + (tone ? " " + tone : "");
-      dot.style.background =
-        tone === "crit" ? "var(--crit)" :
-        tone === "warn" ? "var(--warn)" :
-        "var(--ok)";
-
-      countEl.textContent = `PULSES: ${pulseCount}`;
-      if (pidValue !== undefined && pidValue !== null) {
-        pidEl.textContent = `PID: ${pidValue}`;
-      }
-      if (snippetText !== undefined && snippetText !== null) {
-        snipEl.textContent = snippetText;
-      }
-    }
-
-    function setHexDump(nextHex) {
-      if (!nextHex || nextHex === lastHexValue) return;
-      lastHexValue = nextHex;
-      document.getElementById("hex-dump").textContent = nextHex;
-    }
-
-    function setControlsDisabled(disabled) {
-      document.querySelectorAll(".ctrl-btn").forEach((btn) => {
-        btn.disabled = disabled;
+    const tabs = document.querySelectorAll(".nav-btn");
+    tabs.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        tabs.forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
       });
+    });
+
+    function authHeaders() {
+      const token = document.getElementById("adminToken").value.trim();
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers["X-Hailab-Token"] = token;
+      return headers;
     }
 
-    function setSupervisorDisabled(disabled) {
-      document.querySelectorAll(".sup-btn").forEach((btn) => {
-        btn.disabled = disabled;
-      });
+    function setOutput(text) {
+      document.getElementById("commandOutput").textContent =
+        typeof text === "string" ? text : JSON.stringify(text, null, 2);
     }
 
-    function updateSupervisorMeta(data) {
-      const metaEl = document.getElementById("supervisor-meta");
-      if (!data || typeof data !== "object") return;
-      const pids = data.pids || {};
-      const res = data.result || {};
-      const wPid = pids.worker_pid ?? "--";
-      const wdPid = pids.watchdog_pid ?? "--";
-      const wAlive = data.worker_alive !== undefined ? data.worker_alive : (res.worker_alive ?? "--");
-      const wdAlive = data.watchdog_alive !== undefined ? data.watchdog_alive : (res.watchdog_alive ?? "--");
-      metaEl.textContent = `Worker PID: ${wPid} | Watchdog PID: ${wdPid} | Worker Alive: ${wAlive} | Watchdog Alive: ${wdAlive}`;
-    }
-
-    async function supervisorStart() {
-      const box = document.getElementById("supervisor-box");
-      setSupervisorDisabled(true);
+    async function postAction(url) {
       try {
-        const res = await fetch("/supervisor/start", { method: "POST" });
+        const res = await fetch(url, { method: "POST", headers: authHeaders(), body: "{}" });
         const data = await res.json();
-        box.textContent = JSON.stringify(data, null, 2);
-        updateSupervisorMeta(data);
-      } catch (e) {
-        box.textContent = JSON.stringify({ ok: false, error: String(e) }, null, 2);
-      } finally {
-        setSupervisorDisabled(false);
-      }
-    }
-
-    async function supervisorRefreshStatus() {
-      const box = document.getElementById("supervisor-box");
-      try {
-        const res = await fetch("/supervisor/status");
-        const data = await res.json();
-        box.textContent = JSON.stringify(data, null, 2);
-        updateSupervisorMeta(data);
-      } catch (e) {
-        box.textContent = JSON.stringify({ ok: false, error: String(e) }, null, 2);
-      }
-    }
-
-    async function supervisorTerminate() {
-      const box = document.getElementById("supervisor-box");
-      const inputEl = document.getElementById("supervisor-grace-timeout");
-      const parsed = parseFloat(inputEl && inputEl.value ? inputEl.value : "0.5");
-      const graceTimeout = Number.isFinite(parsed) && parsed > 0 ? parsed : 0.5;
-      setSupervisorDisabled(true);
-      try {
-        const res = await fetch("/supervisor/terminate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ grace_timeout: graceTimeout }),
-        });
-        const data = await res.json();
-        box.textContent = JSON.stringify(data, null, 2);
-        updateSupervisorMeta(data);
+        setOutput(data);
         await refreshAll();
-      } catch (e) {
-        box.textContent = JSON.stringify({ ok: false, error: String(e) }, null, 2);
-      } finally {
-        setSupervisorDisabled(false);
+      } catch (err) {
+        setOutput("Request failed: " + err);
       }
     }
 
-    function setTimelineStep(id, label, stateClass) {
-      const li = document.getElementById("step-" + id);
-      const st = document.getElementById("t-" + id);
-      li.className = stateClass || "";
-      st.textContent = label;
-    }
-
-    function updateTimeline(data) {
-      if (data.is_isolated) {
-        setTimelineStep(1, data.blackbox || data.blackbox_sealed ? "SEALED" : "RECORDED", "done");
-        setTimelineStep(2, "ZEROIZED", "done");
-        setTimelineStep(3, !data.mlocked ? "UNLOCKED" : "CHECK", "done");
-        setTimelineStep(4, "LOCKED DOWN", "active");
-      } else if (data.is_purged) {
-        setTimelineStep(1, data.blackbox_sealed ? "SEALED" : "STANDBY", data.blackbox_sealed ? "done" : "");
-        setTimelineStep(2, "ZEROIZED", "done");
-        setTimelineStep(3, !data.mlocked ? "UNLOCKED" : "CHECK", "done");
-        setTimelineStep(4, "STANDBY", "");
-      } else {
-        setTimelineStep(1, "ARMED", "");
-        setTimelineStep(2, "ACTIVE", "");
-        setTimelineStep(3, data.mlocked ? "PINNED" : "UNLOCKED", data.mlocked ? "done" : "");
-        setTimelineStep(4, "NORMAL", "");
-      }
-    }
-
-    function applyLiveMlockUI(mlockedBool, statusText) {
-      const el = document.getElementById("mlock-val");
-      el.textContent = mlockedBool ? `LOCKED (${statusText})` : `UNLOCKED (${statusText})`;
-      el.style.color = mlockedBool ? "#4ade80" : "#facc15";
-    }
-
-    function updateDiffSummary(diffObj) {
-      const chEl = document.getElementById("diff-changed");
-      const lnEl = document.getElementById("diff-lines");
-      const bbEl = document.getElementById("diff-bb");
-      if (!diffObj || typeof diffObj !== "object") {
-        chEl.textContent = "--";
-        lnEl.textContent = "--";
-        bbEl.textContent = "--";
-        return;
-      }
-      chEl.textContent = String(Boolean(diffObj.changed));
-      chEl.style.color = diffObj.changed ? "#facc15" : "#4ade80";
-      lnEl.textContent = diffObj.audit_log_line_delta !== undefined ? String(diffObj.audit_log_line_delta) : "--";
-      bbEl.textContent = diffObj.blackbox_sha256_changed !== undefined ? String(Boolean(diffObj.blackbox_sha256_changed)) : "--";
-    }
-
-    async function loadBundlesList() {
-      const sel = document.getElementById("bundle-select");
-      const metaEl = document.getElementById("bundle-meta");
-      const prevVal = sel.value;
+    async function runAuditCheck() {
       try {
-        const res = await fetch("/api/bundles");
-        const payload = await res.json();
-        const list = Array.isArray(payload.bundles) ? payload.bundles : [];
-        const nextOptions = [];
-        if (!list.length) {
-          const opt = document.createElement("option");
-          opt.value = "";
-          opt.textContent = "No .tar.gz bundles in reports/bundles";
-          nextOptions.push(opt);
-          sel.replaceChildren(...nextOptions);
-          metaEl.textContent = "Create a bundle via tools/forensic_bundle.py create, then click RELOAD LIST.";
-          return;
-        }
-        list.forEach((item) => {
-          const opt = document.createElement("option");
-          opt.value = item.filename;
-          opt.textContent = `${item.filename} (${item.size_bytes} B)`;
-          nextOptions.push(opt);
-        });
-        sel.replaceChildren(...nextOptions);
-        if (prevVal && list.some((x) => x.filename === prevVal)) {
-          sel.value = prevVal;
-        }
-        metaEl.textContent = `Found ${list.length} bundle(s) in reports/bundles.`;
-      } catch (e) {
-        metaEl.textContent = "Failed to load bundles list: " + e;
-      }
-    }
-
-    async function verifySelectedBundle(withLedger) {
-      const sel = document.getElementById("bundle-select");
-      const box = document.getElementById("bundle-verify-box");
-      const metaEl = document.getElementById("bundle-meta");
-      const filename = sel.value;
-      if (!filename) {
-        box.textContent = "No bundle selected.";
-        return;
-      }
-      const btn = document.getElementById("verify-bundle-btn");
-      btn.disabled = true;
-      try {
-        const qs = withLedger ? "?ledger=1" : "";
-        const res = await fetch(`/api/bundles/verify/${encodeURIComponent(filename)}${qs}`);
+        const res = await fetch("/run/pytest");
         const data = await res.json();
-        metaEl.textContent = data.valid
-          ? `VERIFIED | Bundle ID: ${data.bundle_id} | Key FP: ${(data.public_key_sha256 || "").slice(0, 16)}...`
-          : `VERIFICATION FAILED | Reason: ${data.reason || "Check failed"}`;
-        box.textContent = JSON.stringify(data, null, 2);
-      } catch (e) {
-        box.textContent = "Bundle verification error: " + e;
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    async function regenerateCompanion() {
-      const btn = document.getElementById("regen-companion-btn");
-      btn.disabled = true;
-      try {
-        const res = await fetch("/api/companion/refresh", { method: "POST" });
-        const data = await res.json();
-        document.getElementById("output-box").textContent = JSON.stringify(data, null, 2);
-        await refreshCompanion();
-      } catch (e) {
-        document.getElementById("output-box").textContent = "Companion refresh error: " + e;
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    async function refreshCompanion() {
-      const metaEl = document.getElementById("companion-meta");
-      const boxEl = document.getElementById("companion-box");
-      try {
-        const res = await fetch("/forensic/companion");
-        const payload = await res.json();
-        updateDiffSummary(payload.diff_from_previous);
-        if (!payload.available) {
-          metaEl.textContent = `Unavailable: ${payload.reason || "No report found"}`;
-          boxEl.textContent = JSON.stringify({
-            parsed_metrics: payload.parsed_metrics ?? null,
-            diff_from_previous: payload.diff_from_previous ?? null,
-          }, null, 2);
-          return;
-        }
-        metaEl.textContent = `Checked UTC: ${payload.checked_at_utc || "N/A"} | Server Online: ${Boolean(payload.server_online)}`;
-        boxEl.textContent = JSON.stringify({
-          parsed_metrics: payload.parsed_metrics ?? null,
-          diff_from_previous: payload.diff_from_previous ?? null,
-        }, null, 2);
-      } catch (e) {
-        metaEl.textContent = "Companion fetch error";
-        boxEl.textContent = String(e);
-      }
-    }
-
-    async function createForensicPassport() {
-      const btn = document.getElementById("gen-passport-btn");
-      const boxEl = document.getElementById("passport-box");
-      const metaEl = document.getElementById("passport-meta");
-      btn.disabled = true;
-      try {
-        const res = await fetch("/api/passport/create", { method: "POST" });
-        const data = await res.json();
-        document.getElementById("output-box").textContent = JSON.stringify(data, null, 2);
-        if (data.ok) {
-          metaEl.textContent = `Valid: ${Boolean(data.valid)} | SHA-256: ${(data.passport_sha256 || "").slice(0, 16)}...`;
-          boxEl.textContent = JSON.stringify(data, null, 2);
-        } else {
-          metaEl.textContent = "Passport generation failed";
-          boxEl.textContent = JSON.stringify(data, null, 2);
-        }
-      } catch (e) {
-        metaEl.textContent = "Passport generation error";
-        boxEl.textContent = String(e);
-      } finally {
-        btn.disabled = false;
-      }
-    }
-
-    async function refreshPassport() {
-      const metaEl = document.getElementById("passport-meta");
-      const boxEl = document.getElementById("passport-box");
-      try {
-        const res = await fetch("/forensic/passport");
-        const payload = await res.json();
-        if (!payload.available) {
-          metaEl.textContent = `Unavailable: ${payload.reason || "No passport found"}`;
-          boxEl.textContent = JSON.stringify(payload, null, 2);
-          return;
-        }
-        metaEl.textContent = `Valid: ${Boolean(payload.valid)} | Schema: ${payload.schema_version || "N/A"} | SHA-256: ${(payload.passport_sha256 || "").slice(0, 16)}...`;
-        boxEl.textContent = JSON.stringify(payload, null, 2);
-      } catch (e) {
-        metaEl.textContent = "Passport fetch error";
-        boxEl.textContent = String(e);
-      }
-    }
-
-    async function resetDemoState() {
-      setControlsDisabled(true);
-      try {
-        const res = await fetch("/api/demo/reset", { method: "POST" });
-        const data = await res.json();
-        document.getElementById("output-box").textContent = JSON.stringify(data, null, 2);
+        setOutput(data.result || JSON.stringify(data, null, 2));
         await refreshAll();
-        await supervisorRefreshStatus();
-      } catch (e) {
-        document.getElementById("output-box").textContent = "Reset error: " + e;
-      } finally {
-        setControlsDisabled(false);
+      } catch (err) {
+        setOutput("Audit check failed: " + err);
       }
+    }
+
+    function copyHex() {
+      const txt = document.getElementById("hexDump").textContent || "";
+      navigator.clipboard?.writeText(txt).catch(() => {});
+      setOutput("Copied hex dump to clipboard.");
+    }
+
+    async function loadSummary() {
+      const res = await fetch("/forensic/summary");
+      const data = await res.json();
+      document.getElementById("summaryJson").textContent = JSON.stringify(data, null, 2);
+
+      const gatePill = document.getElementById("gatePill");
+      gatePill.textContent = "GATE: " + (data.gate_state || "--");
+      gatePill.className = "pill " + (data.is_isolated ? "crit" : "ok");
+
+      const chain = data.chain || {};
+      const chainPill = document.getElementById("chainPill");
+      chainPill.textContent = "CHAIN: " + (chain.status || "--");
+      chainPill.className = "pill " + (chain.status === "VERIFIED" ? "ok" : "crit");
+      document.getElementById("kpiChain").textContent = chain.status || "--";
+      document.getElementById("kpiChainSub").textContent = "Entries: " + (chain.entries ?? "--");
+
+      document.getElementById("kpiMlock").textContent = data.mlocked ? "LOCKED" : "UNLOCKED";
+      document.getElementById("kpiAddr").textContent = `PID: ${data.pid} | ${data.buffer_address}`;
+
+      const bb = data.blackbox;
+      document.getElementById("kpiBlackbox").textContent = data.blackbox_sealed ? "SEALED" : "ARMED";
+      document.getElementById("kpiBlackboxSub").textContent = bb ? `Sealed: ${bb.timestamp}` : "No seal yet";
+
+      const pol = data.policy || {};
+      const sigOk = Boolean(pol.signature_artifact_present);
+      document.getElementById("kpiPolicy").textContent = sigOk ? "SIGNED / PRESENT" : "UNSIGNED / PRESENT";
+      document.getElementById("kpiPolicySha").textContent = "SHA-256: " + (pol.policy_sha256 || "--").slice(0, 20) + "...";
+      const polPill = document.getElementById("policyPill");
+      polPill.textContent = sigOk ? "POLICY: SIGNED" : "POLICY: UNSIGNED / PRESENT";
+      polPill.className = "pill " + (sigOk ? "ok" : "warn");
+    }
+
+    async function loadLogs() {
+      const res = await fetch("/audit/logs");
+      const data = await res.json();
+      document.getElementById("auditLogsBox").textContent = (data.logs || []).join("\n") || "No logs.";
+    }
+
+    async function loadPassport() {
+      const res = await fetch("/forensic/passport");
+      const data = await res.json();
+      document.getElementById("passportJson").textContent = JSON.stringify(data, null, 2);
+    }
+
+    async function loadCompanion() {
+      const res = await fetch("/forensic/companion");
+      const data = await res.json();
+      document.getElementById("companionJson").textContent = JSON.stringify(data, null, 2);
+    }
+
+    async function loadSupervisor() {
+      const res = await fetch("/supervisor/status");
+      const data = await res.json();
+      document.getElementById("supervisorJson").textContent = JSON.stringify(data, null, 2);
+    }
+
+    async function loadBundles() {
+      const res = await fetch("/api/bundles");
+      const data = await res.json();
+      document.getElementById("bundlesJson").textContent = JSON.stringify(data, null, 2);
+    }
+
+    async function askCopilot() {
+      const q = encodeURIComponent(document.getElementById("copilotInput").value || "");
+      const res = await fetch(`/api/copilot?q=${q}`);
+      const data = await res.json();
+      document.getElementById("copilotAnswer").textContent = data.answer || JSON.stringify(data, null, 2);
     }
 
     async function refreshAll() {
-      try {
-        const [stRes, sumRes, logsRes, metRes] = await Promise.all([
-          fetch("/status"),
-          fetch("/forensic/summary"),
-          fetch("/audit/logs"),
-          fetch("/metrics")
-        ]);
-        const st = await stRes.json();
-        const sum = await sumRes.json();
-        const logs = await logsRes.json();
-        const metText = await metRes.text();
-
-        applyLiveMlockUI(Boolean(st.mlocked), sum.mlock_status);
-        applySystemBadge(st.status, Boolean(sum.is_isolated), Boolean(sum.is_purged));
-
-        document.getElementById("mode-badge").textContent = `MODE: ${sum.mode}`;
-        document.getElementById("prctl-badge").textContent = `PRCTL: ${sum.prctl_dumpable}`;
-        setHexDump(st.memory_hex);
-
-        const pol = sum.policy || {};
-        const polValEl = document.getElementById("policy-val");
-        const polMetaEl = document.getElementById("policy-meta");
-        polValEl.textContent = pol.policy_present ? (pol.signature_artifact_present ? "SIGNED ARTIFACT" : "UNSIGNED / PRESENT") : "MISSING";
-        polValEl.style.color = pol.policy_present ? "#4ade80" : "#f87171";
-        polMetaEl.textContent = pol.policy_sha256 ? `SHA-256: ${pol.policy_sha256.slice(0, 16)}...` : "tools/policy.json not found";
-
-        const ch = sum.chain || {};
-        const chainEl = document.getElementById("chain-val");
-        chainEl.textContent = ch.status === "VERIFIED" ? `VERIFIED (${ch.entries} entries)` : `${ch.status || "UNKNOWN"}`;
-        chainEl.style.color = ch.status === "VERIFIED" ? "#4ade80" : "#f87171";
-
-        const bbMetaEl = document.getElementById("blackbox-meta");
-        const runtimeInfo = `PID: ${sum.pid} | Buffer: ${sum.buffer_address}`;
-        if (sum.blackbox) {
-          document.getElementById("blackbox-val").textContent = `SEALED @ ${sum.blackbox.timestamp}`;
-          bbMetaEl.textContent = `${runtimeInfo} | Sealed PID: ${sum.blackbox.pid}`;
-        } else {
-          document.getElementById("blackbox-val").textContent = "ARMED (.enc)";
-          bbMetaEl.textContent = `${runtimeInfo} | No black-box sealed yet in this session.`;
-        }
-
-        const parseMetric = (name) => {
-          const m = metText.match(new RegExp(`^${name}\\s+([01])`, "m"));
-          return m ? m[1] : "0";
-        };
-        document.getElementById("m-mlocked").textContent = parseMetric("hailab_memory_mlocked");
-        document.getElementById("m-purged").textContent = parseMetric("hailab_memory_purged");
-        document.getElementById("m-isolated").textContent = parseMetric("hailab_system_isolated");
-        document.getElementById("m-sealed").textContent = parseMetric("hailab_blackbox_sealed");
-
-        document.getElementById("logs-box").textContent =
-          (logs.logs && logs.logs.length) ? logs.logs.join("\n") : "No audit entries yet.";
-
-        updateTimeline(sum);
-        await refreshCompanion();
-      } catch (e) {
-        document.getElementById("output-box").textContent = "Telemetry error: " + e;
-      }
+      const st = await (await fetch("/status")).json();
+      document.getElementById("hexDump").textContent = st.memory_hex || "--";
+      await Promise.all([loadSummary(), loadLogs(), loadPassport(), loadCompanion(), loadSupervisor(), loadBundles()]);
     }
 
-    async function runAction(url) {
-      setControlsDisabled(true);
-      const method = (url === "/run/fuzz" || url === "/run/zeroize" || url === "/run/panic")
-        ? "POST"
-        : "GET";
-      try {
-        const res = await fetch(url, { method });
-        const data = await res.json();
-        document.getElementById("output-box").textContent = data.result || JSON.stringify(data, null, 2);
-        await refreshAll();
-      } catch (e) {
-        document.getElementById("output-box").textContent = "Action error: " + e;
-      } finally {
-        setControlsDisabled(false);
-      }
+    function connectStreams() {
+      const esPulse = new EventSource("/stream-code-pulse");
+      esPulse.onmessage = (ev) => {
+        try {
+          const d = JSON.parse(ev.data);
+          document.getElementById("pulseLine").textContent = `[${d.state}] PID ${d.pid} — ${d.live_code_snippet}`;
+          if (d.memory_hex) document.getElementById("hexDump").textContent = d.memory_hex;
+          const dot = document.getElementById("brandDot");
+          dot.style.background = d.state === "ISOLATED_LOCKDOWN" ? "var(--crit)" : "var(--ok)";
+        } catch (_) {}
+      };
     }
 
-    const pulseSource = new EventSource("/stream-code-pulse");
-    pulseSource.onmessage = (ev) => {
-      try {
-        const d = JSON.parse(ev.data);
-        pulseCount += 1;
-        const pulseState = d.state || "SECURE_ACTIVE";
-        document.getElementById("pulse-line").textContent =
-          `[PID ${d.pid}] [${pulseState}] ${d.live_code_snippet}`;
-        const tone = pulseState === "ISOLATED_LOCKDOWN" ? "crit" : "";
-        updateMiniPulse(pulseState, d.live_code_snippet, d.pid, tone);
-        setHexDump(d.memory_hex);
-      } catch (_) {}
-    };
-    pulseSource.onerror = () => {
-      document.getElementById("pulse-line").textContent = "Pulse stream reconnecting...";
-      updateMiniPulse("RECONNECTING", undefined, undefined, "warn");
-    };
-
-    const statusSource = new EventSource("/stream-status");
-    statusSource.onmessage = (ev) => {
-      try {
-        const d = JSON.parse(ev.data);
-        applyLiveMlockUI(Boolean(d.mlocked), d.memory_buffer);
-        if (d.status) {
-          applySystemBadge(d.status, d.status === "ISOLATED_LOCKDOWN", d.status === "MEMORY_PURGED");
-        }
-        setHexDump(d.memory_hex);
-      } catch (_) {}
-    };
-    statusSource.onerror = () => {
-      // المتصفح يعيد الاتصال تلقائياً بـ EventSource؛ نبقي التحديث الدوري عبر refreshAll
-    };
-
-    function toggleCopilot() {
-      const p = document.getElementById("ai-copilot-panel");
-      p.style.display = (p.style.display === "flex") ? "none" : "flex";
-    }
-
-    function appendCopilotMsg(text, sender) {
-      const box = document.getElementById("ai-copilot-messages");
-      const div = document.createElement("div");
-      div.className = sender === "user" ? "msg-user" : "msg-ai";
-      div.textContent = text;
-      box.appendChild(div);
-      box.scrollTop = box.scrollHeight;
-    }
-
-    async function safeFetchJson(url) {
-      try {
-        const res = await fetch(url);
-        if (!res.ok) return null;
-        return await res.json();
-      } catch (_) {
-        return null;
-      }
-    }
-
-    async function runQuickDiag(mode) {
-      if (mode === "passport") {
-        appendCopilotMsg("Verify Passport", "user");
-        const data = await safeFetchJson("/forensic/passport");
-        if (!data || data.available === false) {
-          appendCopilotMsg("Could not read /forensic/passport endpoint.", "ai");
-          return;
-        }
-        const c = data.checks || {};
-        const summary = [
-          `Schema: ${data.schema_version || "unknown"}`,
-          `SHA-256: ${(data.passport_sha256 || "").slice(0, 16)}...`,
-          `Baseline Valid: ${c.frozen_baseline_valid}`,
-          `Refusal Chain: ${c.refusal_chain_valid}`,
-          `Seal Digest: ${c.seal_digest_valid}`,
-          `Witness MAC: ${c.witness_mac_valid}`,
-          `Errors: ${(data.errors || []).length}`
-        ].join("\n");
-        appendCopilotMsg(summary, "ai");
-      } else if (mode === "companion") {
-        appendCopilotMsg("Diff Analysis", "user");
-        const data = await safeFetchJson("/forensic/companion");
-        if (!data || !data.diff_from_previous) {
-          appendCopilotMsg("Could not read /forensic/companion diff.", "ai");
-          return;
-        }
-        const d = data.diff_from_previous;
-        const delta = d.audit_log_line_delta ?? 0;
-        const deltaLabel = delta > 0 ? `+${delta}` : String(delta);
-        const summary = [
-          `State Changed: ${d.changed}`,
-          `Audit Line Delta: ${deltaLabel}`,
-          `Blackbox SHA-256 Changed: ${d.blackbox_sha256_changed}`,
-          `Critical Diffs: ${(d.critical_diffs || []).join("; ") || "None"}`
-        ].join("\n");
-        appendCopilotMsg(summary, "ai");
-      } else if (mode === "logs") {
-        appendCopilotMsg("Audit Logs", "user");
-        const data = await safeFetchJson("/audit/logs");
-        const lines = (data && Array.isArray(data.logs)) ? data.logs.slice(-4) : [];
-        if (!lines.length) {
-          appendCopilotMsg("No audit log entries available.", "ai");
-          return;
-        }
-        appendCopilotMsg("Latest Audit Entries:\n" + lines.join("\n"), "ai");
-      }
-    }
-
-    async function sendCopilotQuery() {
-      const input = document.getElementById("ai-copilot-input");
-      const q = input.value.trim();
-      if (!q) return;
-      input.value = "";
-      appendCopilotMsg(q, "user");
-
-      const lower = q.toLowerCase();
-      if (lower.includes("passport") || lower.includes("seal")) return runQuickDiag("passport");
-      if (lower.includes("diff") || lower.includes("change") || lower.includes("blackbox")) return runQuickDiag("companion");
-      if (lower.includes("log") || lower.includes("hash") || lower.includes("audit")) return runQuickDiag("logs");
-
-      const reply = await safeFetchJson("/api/copilot?q=" + encodeURIComponent(q));
-      if (reply && reply.answer) {
-        appendCopilotMsg(reply.answer, "ai");
-      } else {
-        appendCopilotMsg("Offline deterministic mode active. Try: \"passport\", \"diff\", or \"logs\" to inspect live engine telemetry.", "ai");
-      }
-    }
-
-    refreshAll();
-    loadBundlesList();
-    supervisorRefreshStatus();
-    refreshPassport();
-    setInterval(refreshAll, 3000);
+    refreshAll().catch(() => {});
+    connectStreams();
   </script>
 </body>
 </html>
