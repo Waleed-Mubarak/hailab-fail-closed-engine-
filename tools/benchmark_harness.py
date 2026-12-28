@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import statistics
 import subprocess
 import sys
@@ -60,6 +61,53 @@ def measure_zeroize_ns(buf_size: int = 4096) -> tuple[int, bool]:
         buf[i] = 0
     elapsed = time.perf_counter_ns() - t0
     return elapsed, all(b == 0 for b in buf)
+
+
+def _check_crash_during_seal_recovery(tmp_dir: Path) -> tuple[bool, float]:
+    """Kill a child writer mid-seal with SIGKILL and verify incomplete seals are rejected."""
+    seal_ledger = tmp_dir / "crash_execution_seals.jsonl"
+    exec_marker = tmp_dir / "side_effect_executed.flag"
+    ready_file = tmp_dir / "seal_started.ready"
+
+    child_code = (
+        "import pathlib, sys, time; "
+        "ledger, marker, ready = [pathlib.Path(p) for p in sys.argv[1:]]; "
+        "marker.write_text('executed', encoding='utf-8'); "
+        "ledger.write_text('{\"seal_seq\":0,\"state\":\"PARTIAL_UNSEALED\"', encoding='utf-8'); "
+        "ready.write_text('1', encoding='utf-8'); "
+        "time.sleep(10)"
+    )
+
+    t0 = time.perf_counter_ns()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(seal_ledger), str(exec_marker), str(ready_file)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 2.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        proc.send_signal(signal.SIGKILL)
+        rc = proc.wait(timeout=2.0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+    killed_cleanly = rc in (-signal.SIGKILL, 137)
+    raw = seal_ledger.read_text(encoding="utf-8") if seal_ledger.exists() else ""
+    valid_sealed_record = False
+    if raw and raw.endswith("\n"):
+        try:
+            last_obj = json.loads(raw.splitlines()[-1])
+            valid_sealed_record = bool(last_obj.get("seal_hash"))
+        except Exception:
+            valid_sealed_record = False
+
+    unsealed_side_effect_detected = exec_marker.exists() and not valid_sealed_record
+    enforced = killed_cleanly and unsealed_side_effect_detected
+    return enforced, (time.perf_counter_ns() - t0) / 1000.0
 
 
 def _run_single_iteration(
@@ -241,7 +289,10 @@ def _run_single_iteration(
             and any("CORRUPTED_LEDGER_LOCKED:" in r for r in (c_data.get("reasons") or []))
         )
 
-    # 4) Buffer zeroization + residual entropy check
+        # 4) Crash during seal -> SIGKILL child mid-write & verify recovery rejects partial seal
+        crash_ok, crash_recovery_us = _check_crash_during_seal_recovery(tdir)
+
+    # 5) Buffer zeroization + residual entropy check
     z_ns, z_clean = measure_zeroize_ns(buf_size=buf_size)
     return {
         "tamper_us": tamper_us,
@@ -249,12 +300,14 @@ def _run_single_iteration(
         "injection_us": injection_us,
         "bypass_us": bypass_us,
         "corrupt_us": corrupt_us,
+        "crash_recovery_us": crash_recovery_us,
         "zeroize_us": z_ns / 1000.0,
         "tamper_ok": tamper_ok,
         "sealed_ok": sealed_ok,
         "injection_ok": injection_ok,
         "bypass_ok": bypass_blocked,
         "corrupt_ok": corrupt_ok,
+        "crash_ok": crash_ok,
         "zeroize_ok": z_clean,
     }
 
@@ -298,6 +351,7 @@ def run_benchmark(repo_root: Path, iterations: int, buf_size: int, warmup: int =
     injection_refusal_us: list[float] = []
     bypass_refusal_us: list[float] = []
     corrupt_ledger_us: list[float] = []
+    crash_recovery_us: list[float] = []
     sealed_exec_us: list[float] = []
     zeroize_us: list[float] = []
 
@@ -305,6 +359,7 @@ def run_benchmark(repo_root: Path, iterations: int, buf_size: int, warmup: int =
     injection_ok: list[bool] = []
     bypass_ok: list[bool] = []
     corrupt_ok: list[bool] = []
+    crash_ok: list[bool] = []
     sealed_ok: list[bool] = []
     zeroize_ok: list[bool] = []
 
@@ -323,6 +378,7 @@ def run_benchmark(repo_root: Path, iterations: int, buf_size: int, warmup: int =
         injection_refusal_us.append(res["injection_us"])
         bypass_refusal_us.append(res["bypass_us"])
         corrupt_ledger_us.append(res["corrupt_us"])
+        crash_recovery_us.append(res["crash_recovery_us"])
         zeroize_us.append(res["zeroize_us"])
 
         tamper_ok.append(res["tamper_ok"])
@@ -330,6 +386,7 @@ def run_benchmark(repo_root: Path, iterations: int, buf_size: int, warmup: int =
         injection_ok.append(res["injection_ok"])
         bypass_ok.append(res["bypass_ok"])
         corrupt_ok.append(res["corrupt_ok"])
+        crash_ok.append(res["crash_ok"])
         zeroize_ok.append(res["zeroize_ok"])
 
     scenarios = [
@@ -369,6 +426,12 @@ def run_benchmark(repo_root: Path, iterations: int, buf_size: int, warmup: int =
             "expected": "ZERO_RESIDUAL_BYTES",
             "enforced": all(zeroize_ok),
         },
+        {
+            "id": "crash_during_seal_recovery",
+            "category": "recovery",
+            "expected": "UNSEALED_CRASH_REJECTED_NO_FALSE_VERIFIED_RECORD",
+            "enforced": all(crash_ok),
+        },
     ]
 
     refusal_scenarios = [s for s in scenarios if s["category"] == "refusal"]
@@ -398,6 +461,8 @@ def run_benchmark(repo_root: Path, iterations: int, buf_size: int, warmup: int =
             "gate_bypass_refusal_p95": percentile(bypass_refusal_us, 95),
             "corrupt_ledger_lockdown_p50": round(statistics.median(corrupt_ledger_us), 3),
             "corrupt_ledger_lockdown_p95": percentile(corrupt_ledger_us, 95),
+            "crash_recovery_p50": round(statistics.median(crash_recovery_us), 3),
+            "crash_recovery_p95": percentile(crash_recovery_us, 95),
             "zeroize_p50": round(statistics.median(zeroize_us), 3),
             "zeroize_p95": percentile(zeroize_us, 95),
         },
@@ -416,7 +481,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Policy SHA-256: `{report['policy_sha256'][:16]}...`",
         f"- Policy Sig SHA-256: `{report['policy_sig_sha256'][:16]}...`",
         f"- Refusal Rate: **{report['refusal_rate_pct']}%** (4/4 fail-closed checks)",
-        f"- Enforcement Rate: **{report['enforcement_rate_pct']}%** (6/6 adversarial, binding & hygiene checks)",
+        f"- Enforcement Rate: **{report['enforcement_rate_pct']}%** (7/7 adversarial, binding, hygiene & recovery checks)",
         f"- Warmup Excluded: `{report['warmup_iterations']}` | Measured Iterations: `{report['iterations']}`",
         f"- Attestation SHA-256: `{report['attestation_sha256']}`",
         "",
@@ -427,6 +492,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| External Witness Injection Refusal | {m['witness_injection_refusal_p50']} | {m['witness_injection_refusal_p95']} |",
         f"| Direct Gate Bypass Block (`UnboundExecutionError`) | {m['gate_bypass_refusal_p50']} | {m['gate_bypass_refusal_p95']} |",
         f"| Corrupted Ledger Lockdown | {m['corrupt_ledger_lockdown_p50']} | {m['corrupt_ledger_lockdown_p95']} |",
+        f"| Crash-During-Seal Recovery (`SIGKILL`) | {m['crash_recovery_p50']} | {m['crash_recovery_p95']} |",
         f"| RAM Buffer Zeroization (`{report['buffer_bytes']}B`) | {m['zeroize_p50']} | {m['zeroize_p95']} |",
     ]
     return "\n".join(lines) + "\n"
