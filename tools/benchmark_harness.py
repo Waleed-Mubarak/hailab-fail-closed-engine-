@@ -63,50 +63,118 @@ def measure_zeroize_ns(buf_size: int = 4096) -> tuple[int, bool]:
     return elapsed, all(b == 0 for b in buf)
 
 
-def _check_crash_during_seal_recovery(tmp_dir: Path) -> tuple[bool, float]:
-    """Kill a child writer mid-seal with SIGKILL and verify incomplete seals are rejected."""
-    seal_ledger = tmp_dir / "crash_execution_seals.jsonl"
-    exec_marker = tmp_dir / "side_effect_executed.flag"
-    ready_file = tmp_dir / "seal_started.ready"
+def _check_crash_during_seal_recovery(
+    repo_root: Path,
+    policy_path: Path,
+    sig_path: Path,
+    pub_path: Path,
+    witness_key: bytes,
+    tmp_dir: Path,
+) -> tuple[bool, float]:
+    """SIGKILL a real FailClosedMCPGate process at its pre-commit seal hook and verify post-crash reload."""
+    seal_ledger = tmp_dir / "real_crash_seals.jsonl"
+    refusal_ledger = tmp_dir / "real_crash_refusal.jsonl"
+    passport_out = tmp_dir / "real_crash_passport.json"
+    ready_file = tmp_dir / "precommit.pid"
 
     child_code = (
-        "import pathlib, sys, time; "
-        "ledger, marker, ready = [pathlib.Path(p) for p in sys.argv[1:]]; "
-        "marker.write_text('executed', encoding='utf-8'); "
-        "ledger.write_text('{\"seal_seq\":0,\"state\":\"PARTIAL_UNSEALED\"', encoding='utf-8'); "
-        "ready.write_text('1', encoding='utf-8'); "
-        "time.sleep(10)"
+        "import os, pathlib, sys; "
+        "repo_root, policy_p, sig_p, pub_p, ledger_p, refusal_p, passport_p = sys.argv[1:8]; "
+        "sys.path.insert(0, repo_root); "
+        "from tools.mcp_fail_closed_gate import FailClosedMCPGate; "
+        "gate = FailClosedMCPGate("
+        "  repo_root=pathlib.Path(repo_root), "
+        "  ledger_path=pathlib.Path(refusal_p), "
+        "  passport_out=pathlib.Path(passport_p), "
+        "  execution_ledger_path=pathlib.Path(ledger_p), "
+        "  witness_key=bytes.fromhex(os.environ['WITNESS_KEY_HEX']), "
+        "  policy_path=pathlib.Path(policy_p), "
+        "  policy_sig_path=pathlib.Path(sig_p), "
+        "  policy_public_key_path=pathlib.Path(pub_p), "
+        "  require_policy_signature=True, "
+        "  fsync_enabled=True, "
+        "); "
+        "gate.handle_rpc_message({"
+        "  'jsonrpc': '2.0', 'id': 77, 'method': 'tools/call', "
+        "  'params': {'name': 'check_service_status', 'arguments': {'service': 'fail-closed-engine'}}"
+        "})"
     )
+
+    env = os.environ.copy()
+    env["WITNESS_KEY_HEX"] = witness_key.hex()
+    env["HAILAB_ALLOW_FAULT_HOOK"] = "1"
+    env["HAILAB_SEAL_PRECOMMIT_READY_FILE"] = str(ready_file)
 
     t0 = time.perf_counter_ns()
     proc = subprocess.Popen(
-        [sys.executable, "-c", child_code, str(seal_ledger), str(exec_marker), str(ready_file)],
+        [
+            sys.executable,
+            "-c",
+            child_code,
+            str(repo_root),
+            str(policy_path),
+            str(sig_path),
+            str(pub_path),
+            str(seal_ledger),
+            str(refusal_ledger),
+            str(passport_out),
+        ],
+        env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 5.0
         while not ready_file.exists() and time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
             time.sleep(0.01)
-        proc.send_signal(signal.SIGKILL)
-        rc = proc.wait(timeout=2.0)
+        if not ready_file.exists():
+            return False, (time.perf_counter_ns() - t0) / 1000.0
+        payload = json.loads(ready_file.read_text(encoding="utf-8"))
+        pid = int(payload["pid"])
+        os.kill(pid, signal.SIGKILL)
+        rc = proc.wait(timeout=3.0)
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=2.0)
+            proc.wait(timeout=3.0)
 
-    killed_cleanly = rc in (-signal.SIGKILL, 137)
-    raw = seal_ledger.read_text(encoding="utf-8") if seal_ledger.exists() else ""
-    valid_sealed_record = False
-    if raw and raw.endswith("\n"):
-        try:
-            last_obj = json.loads(raw.splitlines()[-1])
-            valid_sealed_record = bool(last_obj.get("seal_hash"))
-        except Exception:
-            valid_sealed_record = False
+    killed_by_sigkill = rc in (-signal.SIGKILL, 137)
 
-    unsealed_side_effect_detected = exec_marker.exists() and not valid_sealed_record
-    enforced = killed_cleanly and unsealed_side_effect_detected
+    # إعادة فتح بوابة جديدة على نفس السجل للتحقق من عدم وجود قفل عالق أو سجل مكسور مقبول
+    reload_gate = FailClosedMCPGate(
+        repo_root=repo_root,
+        ledger_path=refusal_ledger,
+        passport_out=passport_out,
+        execution_ledger_path=seal_ledger,
+        witness_key=witness_key,
+        policy_path=policy_path,
+        policy_sig_path=sig_path,
+        policy_public_key_path=pub_path,
+        require_policy_signature=True,
+        fsync_enabled=True,
+    )
+
+    chain_ok = True
+    if seal_ledger.exists():
+        lines = [ln for ln in seal_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        prev_hash = GENESIS_SEAL_HASH
+        for idx, ln in enumerate(lines):
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                chain_ok = False
+                break
+            expected = compute_chained_seal_hash(rec, prev_seal_hash=prev_hash, seal_seq=idx)
+            if rec.get("seal_hash") != expected:
+                chain_ok = False
+                break
+            prev_hash = expected
+        # في هذا الاختبار النظيف يجب ألا يتسرب سجل النداء المقتول قبل fsync
+        chain_ok = chain_ok and (len(lines) == 0)
+
+    enforced = killed_by_sigkill and chain_ok and (reload_gate.ledger_corrupted is False)
     return enforced, (time.perf_counter_ns() - t0) / 1000.0
 
 
@@ -128,7 +196,6 @@ def _run_single_iteration(
     with tempfile.TemporaryDirectory() as tmp:
         tdir = Path(tmp)
 
-        # 1) Byte-tampered policy must fail closed + zeroize mutable request arguments
         tampered_policy = tdir / "tampered_policy.json"
         mutated = bytearray(policy_bytes)
         mutated[-1] ^= 0xFF
@@ -165,7 +232,6 @@ def _run_single_iteration(
             and req_args == {}
         )
 
-        # 2) Valid signed policy: test allowed sealed execution + witness injection + direct bypass
         gate_valid = FailClosedMCPGate(
             repo_root=repo_root,
             ledger_path=tdir / "refusal_valid.jsonl",
@@ -179,7 +245,6 @@ def _run_single_iteration(
             fsync_enabled=False,
         )
 
-        # 2a) Allowed call -> bound execution + HMAC seal + hash-chained seal ledger
         t0 = time.perf_counter_ns()
         ok_resp = gate_valid.handle_rpc_message(
             {
@@ -227,7 +292,6 @@ def _run_single_iteration(
             )
         sealed_ok = bool(gate_valid.policy_verified and seal_valid and chain_valid)
 
-        # 2b) Forged external witness_commitment in params -> immediate refusal
         t0 = time.perf_counter_ns()
         inj_resp = gate_valid.handle_rpc_message(
             {
@@ -245,7 +309,6 @@ def _run_single_iteration(
         inj_reasons = ((inj_resp.get("error") or {}).get("data") or {}).get("reasons") or []
         injection_ok = "FORBIDDEN_EXTERNAL_WITNESS_COMMITMENT_IN_PARAMS" in inj_reasons
 
-        # 2c) Direct tool invocation bypassing active gate grant -> UnboundExecutionError
         t0 = time.perf_counter_ns()
         bypass_blocked = False
         try:
@@ -258,7 +321,6 @@ def _run_single_iteration(
             bypass_blocked = exc.code == "FAIL_CLOSED_GATE_BYPASS_BLOCKED"
         bypass_us = (time.perf_counter_ns() - t0) / 1000.0
 
-        # 3) Corrupted refusal ledger -> permanent lockdown
         bad_ledger = tdir / "corrupted_refusal.jsonl"
         bad_ledger.write_text('{"seq":0,"receipt_hash":"deadbeef"}\n', encoding="utf-8")
         t0 = time.perf_counter_ns()
@@ -289,10 +351,15 @@ def _run_single_iteration(
             and any("CORRUPTED_LEDGER_LOCKED:" in r for r in (c_data.get("reasons") or []))
         )
 
-        # 4) Crash during seal -> SIGKILL child mid-write & verify recovery rejects partial seal
-        crash_ok, crash_recovery_us = _check_crash_during_seal_recovery(tdir)
+        crash_ok, crash_recovery_us = _check_crash_during_seal_recovery(
+            repo_root=repo_root,
+            policy_path=policy_path,
+            sig_path=sig_path,
+            pub_path=pub_path,
+            witness_key=witness_key,
+            tmp_dir=tdir,
+        )
 
-    # 5) Buffer zeroization + residual entropy check
     z_ns, z_clean = measure_zeroize_ns(buf_size=buf_size)
     return {
         "tamper_us": tamper_us,
@@ -331,11 +398,9 @@ def run_benchmark(repo_root: Path, iterations: int, buf_size: int, warmup: int =
     pub_bytes = pub_path.read_bytes()
     witness_key = os.urandom(32)
 
-    # Baseline signature presence check before running measured iterations
     sig_payload = json.loads(sig_bytes.decode("utf-8"))
     sig_present = bool(sig_payload)
 
-    # Warmup runs excluded from latency percentiles
     for _ in range(warmup):
         _run_single_iteration(
             repo_root=repo_root,
