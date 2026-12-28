@@ -76,6 +76,7 @@ def _check_crash_during_seal_recovery(
     refusal_ledger = tmp_dir / "real_crash_refusal.jsonl"
     passport_out = tmp_dir / "real_crash_passport.json"
     ready_file = tmp_dir / "precommit.pid"
+    stderr_log = tmp_dir / "crash_child.err"
 
     child_code = (
         "import os, pathlib, sys; "
@@ -106,39 +107,52 @@ def _check_crash_during_seal_recovery(
     env["HAILAB_SEAL_PRECOMMIT_READY_FILE"] = str(ready_file)
 
     t0 = time.perf_counter_ns()
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            child_code,
-            str(repo_root),
-            str(policy_path),
-            str(sig_path),
-            str(pub_path),
-            str(seal_ledger),
-            str(refusal_ledger),
-            str(passport_out),
-        ],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.monotonic() + 5.0
-        while not ready_file.exists() and time.monotonic() < deadline:
-            if proc.poll() is not None:
-                break
-            time.sleep(0.01)
-        if not ready_file.exists():
-            return False, (time.perf_counter_ns() - t0) / 1000.0
-        payload = json.loads(ready_file.read_text(encoding="utf-8"))
-        pid = int(payload["pid"])
-        os.kill(pid, signal.SIGKILL)
-        rc = proc.wait(timeout=3.0)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=3.0)
+    with stderr_log.open("wb") as err_f:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                child_code,
+                str(repo_root),
+                str(policy_path),
+                str(sig_path),
+                str(pub_path),
+                str(seal_ledger),
+                str(refusal_ledger),
+                str(passport_out),
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=err_f,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            payload: dict[str, Any] | None = None
+            while time.monotonic() < deadline:
+                if ready_file.exists():
+                    try:
+                        raw = ready_file.read_text(encoding="utf-8").strip()
+                        if raw:
+                            parsed = json.loads(raw)
+                            if isinstance(parsed, dict) and "pid" in parsed:
+                                payload = parsed
+                                break
+                    except (json.JSONDecodeError, OSError):
+                        pass
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.01)
+
+            if not payload or "pid" not in payload:
+                return False, (time.perf_counter_ns() - t0) / 1000.0
+
+            pid = int(payload["pid"])
+            os.kill(pid, signal.SIGKILL)
+            rc = proc.wait(timeout=3.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3.0)
 
     killed_by_sigkill = rc in (-signal.SIGKILL, 137)
 
