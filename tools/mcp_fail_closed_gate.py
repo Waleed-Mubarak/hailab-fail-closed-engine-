@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -444,6 +445,7 @@ class GroupCommitSealWriter:
         is_leader = False
         should_flush_now = False
         fsync_fd: int | None = None
+        seal_seq = 0
 
         with exclusive_ledger_lock(path, timeout_sec=effective_timeout):
             seal_seq, prev_seal_hash = _load_last_execution_seal_cached(resolved)
@@ -484,6 +486,15 @@ class GroupCommitSealWriter:
                     seal_seq + 1,
                     enriched["seal_hash"],
                 )
+
+        # خطاف اختبار انهيار حقيقي قبل fsync (مُعطّل افتراضياً؛ يُفعّل فقط في اختبارات SIGKILL)
+        precommit_ready = os.environ.get("HAILAB_SEAL_PRECOMMIT_READY_FILE")
+        if precommit_ready:
+            Path(precommit_ready).write_text(
+                json.dumps({"pid": os.getpid(), "ledger": str(resolved), "seal_seq": seal_seq}),
+                encoding="utf-8",
+            )
+            time.sleep(30)
 
         if fsync_enabled and epoch is not None:
             try:
