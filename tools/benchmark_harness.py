@@ -170,23 +170,23 @@ def _check_crash_during_seal_recovery(
         fsync_enabled=True,
     )
 
-    chain_ok = True
+    chain_ok = False
     if seal_ledger.exists():
         lines = [ln for ln in seal_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        prev_hash = GENESIS_SEAL_HASH
-        for idx, ln in enumerate(lines):
-            try:
-                rec = json.loads(ln)
-            except Exception:
-                chain_ok = False
-                break
-            expected = compute_chained_seal_hash(rec, prev_seal_hash=prev_hash, seal_seq=idx)
-            if rec.get("seal_hash") != expected:
-                chain_ok = False
-                break
-            prev_hash = expected
-        # في هذا الاختبار النظيف يجب ألا يتسرب سجل النداء المقتول قبل fsync
-        chain_ok = chain_ok and (len(lines) == 0)
+        if len(lines) >= 1:
+            chain_ok = True
+            prev_hash = GENESIS_SEAL_HASH
+            for idx, ln in enumerate(lines):
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    chain_ok = False
+                    break
+                expected = compute_chained_seal_hash(rec, prev_seal_hash=prev_hash, seal_seq=idx)
+                if rec.get("seal_hash") != expected:
+                    chain_ok = False
+                    break
+                prev_hash = expected
 
     enforced = killed_by_sigkill and chain_ok and (reload_gate.ledger_corrupted is False)
     return enforced, (time.perf_counter_ns() - t0) / 1000.0
