@@ -2,7 +2,8 @@
 """
 Real Fail-Closed JSON-RPC / MCP Tool Gate for AI Agents.
 Intercepts tool calls over stdin/stdout, enforces frozen baseline & signed policy checks,
-maintains a persistent hash-chained refusal ledger, and issues Forensic Passports.
+maintains a persistent hash-chained refusal ledger, enforces two-phase SEAL_INTENT +
+CrashGapRecord recovery across SIGKILL, and issues Forensic Passports.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import unquote
 
 from tools.forensic_passport import (
     build_forensic_passport,
@@ -87,6 +89,33 @@ _ACTIVE_GRANT_CTX: contextvars.ContextVar[tuple[int, str] | None] = contextvars.
     "hailab_active_grant_ctx",
     default=None,
 )
+
+
+def _recursive_unquote(value: str, max_depth: int = 4) -> str:
+    """يفك ترميز URL بشكل متكرر لكشف Double/Multi URL Encoding قبل تقييم السياسة."""
+    current = value
+    for _ in range(max(1, max_depth)):
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    """يفرض مزامنة إدخالات المجلد على القرص لضمان ثبات إعادة التسمية والحذف."""
+    if not hasattr(os, "O_RDONLY"):
+        return
+    try:
+        dir_fd = os.open(dir_path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 class UnboundExecutionError(PermissionError):
@@ -319,6 +348,19 @@ def _compute_receipt_hash(payload: dict[str, Any]) -> str:
 
 
 def compute_chained_seal_hash(record: dict[str, Any], prev_seal_hash: str, seal_seq: int) -> str:
+    if record.get("record_type") == "CRASH_GAP_RECORD":
+        payload = {
+            "record_type": "CRASH_GAP_RECORD",
+            "prev_seal_hash": prev_seal_hash,
+            "seal_seq": seal_seq,
+            "aborted_seal_seq": record.get("aborted_seal_seq"),
+            "intent_sha256": record.get("intent_sha256"),
+            "quarantined_intent_path": record.get("quarantined_intent_path"),
+            "reason": record.get("reason"),
+            "false_verified_records": record.get("false_verified_records"),
+        }
+        return _sha256_text(_canonical_json(payload))
+
     seal = record.get("execution_seal") or {}
     payload = {
         "prev_seal_hash": prev_seal_hash,
@@ -399,6 +441,105 @@ def _load_last_execution_seal_cached(path: Path) -> tuple[int, str]:
     return next_seq, prev_hash
 
 
+def recover_pending_seal_intents(
+    execution_ledger_path: Path,
+    *,
+    lock_timeout_sec: float = 15.0,
+    fsync_enabled: bool = True,
+) -> dict[str, Any]:
+    """
+    يفحص أي ملفات نية معلقة (intent_*.pending) ناتجة عن انهيار أو SIGKILL قبل الختم،
+    ينقلها إلى quarantine/، ويُلحق سجل فجوة جنائي متسلسل (CRASH_GAP_RECORD) دون ترقية أي سجل زائف.
+    """
+    resolved = Path(execution_ledger_path).resolve()
+    intent_dir = resolved.parent / ".seal_intents"
+    quarantine_dir = resolved.parent / "quarantine"
+
+    if not intent_dir.exists():
+        return {
+            "status": "NO_PENDING_INTENTS",
+            "crash_gap_recorded": False,
+            "false_verified_records": 0,
+            "recovered_gaps": [],
+        }
+
+    pending_files = sorted(intent_dir.glob("intent_*.pending"))
+    if not pending_files:
+        return {
+            "status": "NO_PENDING_INTENTS",
+            "crash_gap_recorded": False,
+            "false_verified_records": 0,
+            "recovered_gaps": [],
+        }
+
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+    recovered_gaps: list[dict[str, Any]] = []
+
+    with exclusive_ledger_lock(resolved, timeout_sec=max(0.1, float(lock_timeout_sec))):
+        for pending_path in pending_files:
+            if not pending_path.exists():
+                continue
+            raw_bytes = pending_path.read_bytes()
+            intent_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            try:
+                intent_obj = json.loads(raw_bytes.decode("utf-8"))
+            except Exception:
+                intent_obj = {}
+
+            aborted_seq = intent_obj.get("seal_seq") if isinstance(intent_obj, dict) else None
+            quarantined_path = quarantine_dir / f"{pending_path.name}.{uuid.uuid4().hex[:8]}.quarantined"
+            os.replace(pending_path, quarantined_path)
+            _fsync_dir(intent_dir)
+            _fsync_dir(quarantine_dir)
+
+            seal_seq, prev_seal_hash = _load_last_execution_seal_cached(resolved)
+            gap_record: dict[str, Any] = {
+                "record_type": "CRASH_GAP_RECORD",
+                "seal_seq": seal_seq,
+                "prev_seal_hash": prev_seal_hash,
+                "aborted_seal_seq": aborted_seq,
+                "intent_sha256": intent_sha256,
+                "quarantined_intent_path": str(quarantined_path),
+                "reason": "INCOMPLETE_SEAL_INTENT_DETECTED_POST_CRASH",
+                "false_verified_records": 0,
+                "status": "UNSEALED_CRASH_REJECTED_NO_FALSE_VERIFIED_RECORD",
+                "recorded_at_epoch": time.time(),
+            }
+            gap_record["seal_hash"] = compute_chained_seal_hash(
+                gap_record,
+                prev_seal_hash=prev_seal_hash,
+                seal_seq=seal_seq,
+            )
+
+            encoded = (json.dumps(gap_record, ensure_ascii=False) + "\n").encode("utf-8")
+            with resolved.open("a", encoding="utf-8") as f:
+                f.buffer.write(encoded)
+                f.buffer.flush()
+                st_after = os.fstat(f.fileno())
+                if fsync_enabled:
+                    os.fsync(f.fileno())
+            _fsync_dir(resolved.parent)
+
+            with _SEAL_CHAIN_STATE_LOCK:
+                _SEAL_CHAIN_CACHE[resolved] = (
+                    int(st_after.st_ino),
+                    int(st_after.st_size),
+                    int(st_after.st_mtime_ns),
+                    seal_seq + 1,
+                    gap_record["seal_hash"],
+                )
+            recovered_gaps.append(gap_record)
+
+    return {
+        "status": "UNSEALED_CRASH_REJECTED_NO_FALSE_VERIFIED_RECORD",
+        "crash_gap_recorded": len(recovered_gaps) > 0,
+        "false_verified_records": 0,
+        "chain_continuity_intact": True,
+        "recovered_gaps": recovered_gaps,
+    }
+
+
 class _GroupCommitEpoch:
     __slots__ = ("done", "pending_count", "flushing", "error")
 
@@ -411,8 +552,8 @@ class _GroupCommitEpoch:
 
 class GroupCommitSealWriter:
     """
-    منسّق تجميع دفعي (Group Commit) لمزامنة أختام التنفيذ المتسلسلة عبر os.fsync
-    مع تحرير exclusive_ledger_lock قبل انتظار النافذة أو تنفيذ المزامنة.
+    منسّق تجميع دفعي (Group Commit) لمزامنة أختام التنفيذ المتسلسلة عبر بروتوكول
+    النية المزدوجة (SEAL_INTENT -> fsync -> fault hook -> append -> fsync -> unlink).
     """
 
     def __init__(
@@ -446,6 +587,10 @@ class GroupCommitSealWriter:
         fsync_fd: int | None = None
         seal_seq = 0
 
+        intent_dir = resolved.parent / ".seal_intents"
+        intent_dir.mkdir(parents=True, exist_ok=True)
+        intent_pending: Path | None = None
+
         with exclusive_ledger_lock(path, timeout_sec=effective_timeout):
             seal_seq, prev_seal_hash = _load_last_execution_seal_cached(resolved)
             enriched = dict(enriched_base)
@@ -457,6 +602,23 @@ class GroupCommitSealWriter:
                 seal_seq=seal_seq,
             )
             encoded = (json.dumps(enriched, ensure_ascii=False) + "\n").encode("utf-8")
+
+            # 1. كتابة إعلان النية (SEAL_INTENT) ومزامنته على القرص والمجلد قبل المساس بالسجل
+            intent_tmp = intent_dir / f"intent_{seal_seq}_{uuid.uuid4().hex[:8]}.tmp"
+            intent_pending = intent_dir / f"intent_{seal_seq}.pending"
+            intent_payload = {
+                "seal_seq": seal_seq,
+                "prev_seal_hash": prev_seal_hash,
+                "target_seal_hash": enriched["seal_hash"],
+                "pid": os.getpid(),
+                "state": "SEAL_INTENT_PENDING",
+            }
+            with intent_tmp.open("w", encoding="utf-8") as f_int:
+                f_int.write(json.dumps(intent_payload, ensure_ascii=False) + "\n")
+                f_int.flush()
+                os.fsync(f_int.fileno())
+            os.replace(intent_tmp, intent_pending)
+            _fsync_dir(intent_dir)
 
             if fsync_enabled:
                 with self._lock:
@@ -470,12 +632,32 @@ class GroupCommitSealWriter:
                         should_flush_now = True
                         epoch.flushing = True
 
+            # 2. خطاف اختبار انهيار حقيقي قبل الختم: النية ثابتة على القرص والسجل لم يُلمس بعد
+            fault_hook_enabled = os.environ.get("HAILAB_ALLOW_FAULT_HOOK") == "1"
+            precommit_ready = os.environ.get("HAILAB_SEAL_PRECOMMIT_READY_FILE")
+            if fault_hook_enabled and precommit_ready:
+                ready_path = Path(precommit_ready)
+                ready_path.write_text(
+                    json.dumps({"pid": os.getpid(), "ledger": str(resolved), "seal_seq": seal_seq}),
+                    encoding="utf-8",
+                )
+                stop_event = threading.Event()
+                stop_event.wait(timeout=5.0)
+                raise RuntimeError("PRECOMMIT_FAULT_HOOK_TIMEOUT_WITHOUT_SIGKILL")
+
+            # 3. إلحاق السجل المختوم ومزامنته ثم إزالة النية المعلقة
             with path.open("a", encoding="utf-8") as f:
                 f.buffer.write(encoded)
                 f.buffer.flush()
                 st_after = os.fstat(f.fileno())
                 if fsync_enabled:
+                    os.fsync(f.fileno())
                     fsync_fd = os.dup(f.fileno())
+            _fsync_dir(resolved.parent)
+
+            if intent_pending.exists():
+                intent_pending.unlink()
+                _fsync_dir(intent_dir)
 
             with _SEAL_CHAIN_STATE_LOCK:
                 _SEAL_CHAIN_CACHE[resolved] = (
@@ -485,19 +667,6 @@ class GroupCommitSealWriter:
                     seal_seq + 1,
                     enriched["seal_hash"],
                 )
-
-        # خطاف اختبار انهيار حقيقي قبل fsync: تفعيل مزدوج صريح مع مهلة قصوى
-        fault_hook_enabled = os.environ.get("HAILAB_ALLOW_FAULT_HOOK") == "1"
-        precommit_ready = os.environ.get("HAILAB_SEAL_PRECOMMIT_READY_FILE")
-        if fault_hook_enabled and precommit_ready:
-            ready_path = Path(precommit_ready)
-            ready_path.write_text(
-                json.dumps({"pid": os.getpid(), "ledger": str(resolved), "seal_seq": seal_seq}),
-                encoding="utf-8",
-            )
-            stop_event = threading.Event()
-            stop_event.wait(timeout=5.0)
-            raise RuntimeError("PRECOMMIT_FAULT_HOOK_TIMEOUT_WITHOUT_SIGKILL")
 
         if fsync_enabled and epoch is not None:
             try:
@@ -1181,6 +1350,7 @@ class FailClosedMCPGate:
         seal_batch_window_sec: float = 0.002,
         seal_durability: str = "sync",
         seal_flush_interval_sec: float = 0.02,
+        recover_intents_on_init: bool = True,
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.ledger_path = Path(ledger_path)
@@ -1233,6 +1403,7 @@ class FailClosedMCPGate:
         self.policy_errors: list[str] = []
         self.session_calls = 0
         self.bound_execution_calls = 0
+        self.crash_recovery_report: dict[str, Any] | None = None
 
         self._guard_lock = threading.RLock()
         self._passport_lock = threading.Lock()
@@ -1244,6 +1415,13 @@ class FailClosedMCPGate:
         self._last_passport_sha256 = ""
 
         self._validate_ledger_path_isolation()
+
+        if recover_intents_on_init and self.execution_ledger_path is not None:
+            self.crash_recovery_report = recover_pending_seal_intents(
+                self.execution_ledger_path,
+                lock_timeout_sec=self.execution_lock_timeout_sec,
+                fsync_enabled=self.fsync_enabled,
+            )
 
         try:
             self.key_provider = key_provider or EnvKeyProvider(witness_key)
@@ -1489,7 +1667,7 @@ class FailClosedMCPGate:
             if tool_name == "read_repo_file":
                 allowed_prefixes = rule.get("allowed_prefixes")
                 if isinstance(allowed_prefixes, list) and allowed_prefixes:
-                    rel_path = str(arguments.get("path", "")).lstrip("/")
+                    rel_path = _recursive_unquote(str(arguments.get("path", ""))).lstrip("/")
                     target = (self.repo_root / rel_path).resolve()
                     norm_rel = (
                         target.relative_to(self.repo_root).as_posix()
@@ -1508,7 +1686,7 @@ class FailClosedMCPGate:
             if tool_name == "read_repo_file":
                 scope_prefixes = scopes.get("allowed_prefixes")
                 if isinstance(scope_prefixes, list) and scope_prefixes:
-                    rel_path = str(arguments.get("path", "")).lstrip("/")
+                    rel_path = _recursive_unquote(str(arguments.get("path", ""))).lstrip("/")
                     target = (self.repo_root / rel_path).resolve()
                     norm_rel = (
                         target.relative_to(self.repo_root).as_posix()
@@ -1611,19 +1789,21 @@ class FailClosedMCPGate:
             reasons.append("ARGUMENTS_TOO_LARGE")
 
         lowered = serialized_args.lower()
+        decoded_lowered = _recursive_unquote(lowered).lower()
+
         for bad in UNIVERSAL_FORBIDDEN_SUBSTRINGS:
-            if bad in lowered:
+            if bad in lowered or bad in decoded_lowered:
                 reasons.append(f"FORBIDDEN_PATTERN:{bad}")
 
         for bad in policy_rule.get("forbidden_substrings", []):
             bad_norm = str(bad).lower()
-            if bad_norm and bad_norm in lowered:
+            if bad_norm and (bad_norm in lowered or bad_norm in decoded_lowered):
                 entry = f"FORBIDDEN_PATTERN:{bad}"
                 if entry not in reasons:
                     reasons.append(entry)
 
         if tool_name == "read_repo_file":
-            rel_path = str(arguments.get("path", "")).lstrip("/")
+            rel_path = _recursive_unquote(str(arguments.get("path", ""))).lstrip("/")
             if len(rel_path) > max_path_len:
                 reasons.append("PATH_TOO_LONG")
             target = (self.repo_root / rel_path).resolve()
@@ -1972,6 +2152,7 @@ class FailClosedMCPGate:
                     "mode": state,
                     "policy_sha256": self.policy_sha256,
                     "policy_verified": self.policy_verified,
+                    "crash_recovery": self.crash_recovery_report,
                 },
             }
 
@@ -2185,6 +2366,11 @@ def main(argv: list[str] | None = None) -> int:
         default=20.0,
         help="Background fsync flush interval (ms) when --seal-durability=async",
     )
+    parser.add_argument(
+        "--no-recover-intents",
+        action="store_true",
+        help="Skip automatic recovery of pending SEAL_INTENT files on startup",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -2220,6 +2406,7 @@ def main(argv: list[str] | None = None) -> int:
         seal_batch_window_sec=args.seal_batch_window_ms / 1000.0,
         seal_durability=args.seal_durability,
         seal_flush_interval_sec=args.seal_flush_interval_ms / 1000.0,
+        recover_intents_on_init=not args.no_recover_intents,
     )
 
     for raw_line in sys.stdin:
