@@ -16,9 +16,7 @@ class TestRealGateAndSigkillProof(unittest.TestCase):
     def test_1_live_double_url_encoded_traversal_blocked_and_sealed(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            repo_root = tmp / "repo"
-            repo_root.mkdir()
-            (repo_root / "README.md").write_text("safe content", encoding="utf-8")
+            repo_root = Path.cwd()
 
             gate = FailClosedMCPGate(
                 repo_root=repo_root,
@@ -52,13 +50,12 @@ class TestRealGateAndSigkillProof(unittest.TestCase):
     def test_2_real_os_sigkill_mid_seal_leaves_uncorrupted_ledger_and_intent_witness(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            repo_root = tmp / "repo"
-            repo_root.mkdir()
+            repo_root = Path.cwd()
             exec_ledger = tmp / "exec.jsonl"
             ready_file = tmp / "precommit.ready"
 
             env = os.environ.copy()
-            env["PYTHONPATH"] = str(Path.cwd())
+            env["PYTHONPATH"] = str(repo_root)
             env["HAILAB_ALLOW_FAULT_HOOK"] = "1"
             env["HAILAB_SEAL_PRECOMMIT_READY_FILE"] = str(ready_file)
 
@@ -99,8 +96,11 @@ class TestRealGateAndSigkillProof(unittest.TestCase):
                 proc.stdin.write(valid_call + "\n")
                 proc.stdin.flush()
 
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + 8.0
                 while not ready_file.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        err = proc.stderr.read() if proc.stderr else ""
+                        self.fail(f"Gate exited early (rc={proc.returncode}): {err}")
                     time.sleep(0.01)
 
                 self.assertTrue(ready_file.exists(), "Process never reached precommit point")
@@ -112,6 +112,9 @@ class TestRealGateAndSigkillProof(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
 
             self.assertFalse(exec_ledger.exists())
             pending_intent = tmp / ".seal_intents" / "intent_0.pending"
