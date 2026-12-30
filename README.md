@@ -5,6 +5,7 @@ Deterministic zeroization and autonomous fail-closed security engine for critica
 
 ```bash
 bash tools/build_audit_fixtures.sh
+Post-baseline verification: run python3 verify_audit_chain.py against a pinned environment (requirements.lock) as a supplementary check alongside the certified Scope A baseline (191928d0e5354d8686c664a9aaa20e7ca2d323df) without altering the attested commit.
 ```
 
 ---
